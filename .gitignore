@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & packaging outputs
+build/
+dist/
+*.spec
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local secrets & runtime state
+keys.json
+settings.json
+memory.json
+workflows.json
+*.log
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db

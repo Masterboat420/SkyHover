@@ -1,0 +1,695 @@
+"""On-device voice input (WASAPI-first, native sample rate + Parakeet V3) and local SAPI TTS."""
+
+from __future__ import annotations
+
+import collections
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+SAMPLE_RATE = 16_000
+
+
+@dataclass(frozen=True)
+class AudioDeviceInfo:
+    index: int
+    name: str
+    hostapi: str
+    sample_rate: int
+    channels: int
+    is_default: bool = False
+
+    @property
+    def label(self) -> str:
+        tag = f" [{self.hostapi}]" if self.hostapi else ""
+        return f"{self.name}{tag}"
+
+
+def list_input_devices() -> list[AudioDeviceInfo]:
+    """Enumerate Windows input devices, prioritizing WASAPI over DirectSound/MME."""
+    try:
+        import sounddevice as sd
+
+        apis = list(sd.query_hostapis())
+        devices = list(sd.query_devices())
+    except Exception:
+        return []
+
+    def _api_rank(api_name: str) -> int:
+        n = api_name.lower()
+        if "wasapi" in n:
+            return 0
+        if "directsound" in n:
+            return 1
+        if "mme" in n:
+            return 2
+        return 3
+
+    candidates: list[AudioDeviceInfo] = []
+    for idx, d in enumerate(devices):
+        if int(d.get("max_input_channels") or 0) <= 0:
+            continue
+        api_idx = int(d.get("hostapi") or 0)
+        api_info = apis[api_idx] if 0 <= api_idx < len(apis) else {}
+        api_name = str(api_info.get("name") or "")
+        name = str(d.get("name") or "").strip()
+        # Skip generic virtual mappers and WDM-KS raw endpoints
+        if "wdm-ks" in api_name.lower():
+            continue
+        if name.lower() in ("microsoft sound mapper - input", "primary sound capture driver"):
+            continue
+        is_def = idx == int(api_info.get("default_input_device", -1))
+        short_api = "WASAPI" if "wasapi" in api_name.lower() else "DS" if "directsound" in api_name.lower() else "MME"
+        candidates.append(
+            AudioDeviceInfo(
+                index=idx,
+                name=name,
+                hostapi=short_api,
+                sample_rate=int(round(float(d.get("default_samplerate") or SAMPLE_RATE))),
+                channels=int(d.get("max_input_channels") or 1),
+                is_default=is_def,
+            )
+        )
+
+    candidates.sort(key=lambda c: (_api_rank(c.hostapi), not c.is_default, c.name.lower()))
+    # Deduplicate truncated MME names when a WASAPI device matches their prefix
+    wasapi_names = [c.name.lower() for c in candidates if c.hostapi == "WASAPI"]
+    filtered: list[AudioDeviceInfo] = []
+    for c in candidates:
+        if c.hostapi == "MME" and any(wn.startswith(c.name.lower()[:20]) for wn in wasapi_names):
+            continue
+        if c.hostapi == "DS" and c.name.lower() in wasapi_names:
+            continue
+        filtered.append(c)
+    return filtered
+
+
+def resolve_input_device(preferred_name: str = "") -> AudioDeviceInfo | None:
+    """Resolve the requested mic name (or best WASAPI default)."""
+    devices = list_input_devices()
+    if not devices:
+        return None
+    if preferred_name.strip():
+        target = preferred_name.strip().lower()
+        for d in devices:
+            if d.name.lower() == target or d.label.lower() == target:
+                return d
+        for d in devices:
+            if target in d.name.lower():
+                return d
+    for d in devices:
+        if d.hostapi == "WASAPI" and d.is_default:
+            return d
+    return devices[0]
+
+
+def diagnose_recording(device_name: str, frames_received: int, peak_level: int) -> str | None:
+    """Return an actionable diagnostic message if capture received no usable audio."""
+    name = device_name or "selected microphone"
+    if frames_received <= 0:
+        is_bt = any(k in name.lower() for k in ("pixel buds", "headset", "hands-free", "airpods", "buds", "bluetooth"))
+        if is_bt:
+            return (
+                f"Mic '{name}' returned 0 audio frames (Windows Bluetooth Hands-Free/HFP did not wake up). "
+                "Try reconnecting the earbuds, disabling Multipoint/LE Audio temporarily, closing other apps "
+                "holding the mic, or switching to another mic in the Mic menu."
+            )
+        return (
+            f"Mic '{name}' returned 0 audio frames. Check that the mic is connected, unmuted, "
+            "and allowed in Windows Privacy → Microphone."
+        )
+    if peak_level < 50:
+        return (
+            f"Mic '{name}' recorded silence (peak {peak_level}/32767). "
+            "Check mute/input volume or try selecting a different mic."
+        )
+    return None
+
+
+def _to_int16_bytes(chunks: list[np.ndarray], is_float: bool) -> tuple[bytes, int]:
+    if not chunks:
+        return b"", 0
+    arr = np.concatenate(chunks, axis=0)
+    if arr.ndim > 1:
+        arr = arr[:, 0]
+    if is_float:
+        arr = np.clip(arr.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    else:
+        arr = arr.astype(np.int16)
+    peak = int(np.max(np.abs(arr))) if arr.size else 0
+    return arr.tobytes(), peak
+
+
+class VoiceRecorder:
+    """WASAPI-first recorder using each device's native sample rate + local Parakeet V3."""
+
+    def __init__(self, model_spec: str = "parakeet:v3") -> None:
+        self.model_spec = model_spec
+        self._stream = None
+        self._chunks: list[np.ndarray] = []
+        self._lock = threading.Lock()
+        self._recording = False
+        self._is_float = False
+        self.sample_rate = SAMPLE_RATE
+        self.active_device_name = ""
+        self.frames_received = 0
+        self.peak_level = 0
+        self._last_level_ts = 0.0
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def preload_async(
+        self,
+        on_ready: Callable[[bool, str], None] | None = None,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> None:
+        def _worker() -> None:
+            try:
+                import importlib.util
+                import sys
+
+                from freefall.audio import local_speech
+
+                if not local_speech.python_supported():
+                    if on_ready:
+                        on_ready(False, local_speech.UNSUPPORTED)
+                    return
+                if getattr(sys, "frozen", False):
+                    has_rt = all(importlib.util.find_spec(m) is not None for m in ("onnx_asr", "onnxruntime", "numpy"))
+                else:
+                    has_rt = local_speech.runtime_available()
+                if not has_rt:
+                    if on_ready:
+                        on_ready(False, local_speech.NO_RUNTIME)
+                    return
+                if not local_speech.installed(self.model_spec):
+                    last_pct = -5
+
+                    def _prog(frac: float) -> None:
+                        nonlocal last_pct
+                        pct = int(round(max(0.0, min(1.0, frac)) * 100))
+                        if pct >= last_pct + 5 or pct == 100:
+                            last_pct = pct
+                            if on_progress:
+                                on_progress(f"Downloading voice model ({self.model_spec})… {pct}%")
+
+                    if on_progress:
+                        on_progress(f"First run: downloading voice model ({self.model_spec})…")
+                    local_speech.install(self.model_spec, progress=_prog)
+                if on_progress:
+                    on_progress(f"Loading voice model ({self.model_spec})…")
+                local_speech._run(self.model_spec, None)
+                if on_ready:
+                    on_ready(True, f"{self.model_spec} ready")
+            except Exception as exc:
+                if on_ready:
+                    on_ready(False, str(exc))
+
+        threading.Thread(target=_worker, name="skyhover-stt-preload", daemon=True).start()
+
+    def start(
+        self,
+        device_name: str = "",
+        on_level: Callable[[float], None] | None = None,
+    ) -> str:
+        """Open input stream at native rate (int16 with float32 fallback). Returns device label."""
+        import sounddevice as sd
+
+        with self._lock:
+            if self._recording:
+                return self.active_device_name
+            self._chunks = []
+            self.frames_received = 0
+            self.peak_level = 0
+            self._last_level_ts = 0.0
+
+        info = resolve_input_device(device_name)
+        dev_idx = info.index if info is not None else None
+        sr = info.sample_rate if info is not None else SAMPLE_RATE
+        label = info.label if info is not None else "Default Microphone"
+
+        def _make_cb(is_float: bool):
+            def _cb(indata, frames, time_info, status):
+                if not self._recording:
+                    return
+                self._chunks.append(indata.copy())
+                self.frames_received += int(frames)
+                if on_level is not None:
+                    now = time.monotonic()
+                    if now - self._last_level_ts >= 0.065:
+                        self._last_level_ts = now
+                        x = indata.astype(np.float32)
+                        if not is_float:
+                            x = x / 32768.0
+                        rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+                        level = min(1.0, rms * 6.0)
+                        try:
+                            on_level(level)
+                        except Exception:
+                            pass
+
+            return _cb
+
+        last_err: Exception | None = None
+        for dtype, is_float in (("int16", False), ("float32", True)):
+            try:
+                stream = sd.InputStream(
+                    device=dev_idx,
+                    samplerate=sr,
+                    channels=1,
+                    dtype=dtype,
+                    callback=_make_cb(is_float),
+                )
+                with self._lock:
+                    self._stream = stream
+                    self._is_float = is_float
+                    self.sample_rate = sr
+                    self.active_device_name = info.name if info is not None else label
+                    self._recording = True
+                stream.start()
+                return label
+            except Exception as exc:
+                last_err = exc
+                with self._lock:
+                    self._recording = False
+                    self._stream = None
+        raise RuntimeError(f"Could not open mic '{label}' at {sr} Hz: {last_err}")
+
+    def stop_and_get_pcm(self) -> tuple[bytes, int, int, int, str]:
+        """Stop recording and return (pcm16_bytes, sample_rate, frames_received, peak_level, device_name)."""
+        with self._lock:
+            if not self._recording:
+                return b"", self.sample_rate, 0, 0, self.active_device_name
+            self._recording = False
+            stream = self._stream
+            self._stream = None
+            chunks = self._chunks
+            self._chunks = []
+            is_float = self._is_float
+            sr = self.sample_rate
+            frames = self.frames_received
+            name = self.active_device_name
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        pcm, peak = _to_int16_bytes(chunks, is_float)
+        self.peak_level = peak
+        return pcm, sr, frames, peak, name
+
+    def transcribe(self, pcm: bytes, sample_rate: int | None = None) -> str:
+        sr = sample_rate or self.sample_rate or SAMPLE_RATE
+        if not pcm or len(pcm) < sr // 5:
+            return ""
+        from freefall.audio import local_speech
+
+        return local_speech._run(self.model_spec, pcm, sr)
+
+
+def test_microphone(device_name: str = "", duration_s: float = 1.5) -> tuple[bool, str]:
+    """Quick non-UI diagnostic recording to verify a microphone actually delivers frames."""
+    rec = VoiceRecorder()
+    try:
+        label = rec.start(device_name=device_name)
+    except Exception as exc:
+        return False, str(exc)
+    time.sleep(max(0.5, duration_s))
+    _pcm, sr, frames, peak, name = rec.stop_and_get_pcm()
+    if diag := diagnose_recording(name or label, frames, peak):
+        return False, diag
+    return True, f"OK — '{name}' captured {frames} frames at {sr} Hz (peak {peak}/32767)."
+
+
+class _VADState:
+    """Pure adaptive energy-based Voice Activity Detector for continuous open-mic capture."""
+
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        *,
+        silence_ms: int = 1100,
+        min_speech_ms: int = 350,
+        pre_roll_ms: int = 350,
+        trigger_ms: int = 90,
+        max_utterance_s: float = 20.0,
+    ) -> None:
+        self.sample_rate = max(1, int(sample_rate))
+        self.silence_samples = int(self.sample_rate * silence_ms / 1000.0)
+        self.min_speech_samples = int(self.sample_rate * min_speech_ms / 1000.0)
+        self.pre_roll_samples = int(self.sample_rate * pre_roll_ms / 1000.0)
+        self.trigger_samples = int(self.sample_rate * trigger_ms / 1000.0)
+        self.max_samples = int(self.sample_rate * max_utterance_s)
+
+        self.noise_floor = 0.004
+        self._calib_samples = 0
+        self._calib_target = int(self.sample_rate * 0.35)
+        self._pre_roll: collections.deque[np.ndarray] = collections.deque()
+        self._pre_roll_len = 0
+        self._pending: list[np.ndarray] = []
+        self._pending_len = 0
+        self._utterance: list[np.ndarray] = []
+        self._utterance_len = 0
+        self._speech_len = 0
+        self._silence_len = 0
+        self.is_speaking = False
+
+    def _reset_utterance(self) -> None:
+        self.is_speaking = False
+        self._pending.clear()
+        self._pending_len = 0
+        self._utterance.clear()
+        self._utterance_len = 0
+        self._speech_len = 0
+        self._silence_len = 0
+
+    def _push_pre_roll(self, chunk: np.ndarray) -> None:
+        self._pre_roll.append(chunk)
+        self._pre_roll_len += chunk.size
+        while self._pre_roll and self._pre_roll_len > self.pre_roll_samples:
+            old = self._pre_roll.popleft()
+            self._pre_roll_len -= old.size
+
+    @property
+    def threshold(self) -> float:
+        return max(0.015, self.noise_floor * 2.8)
+
+    def feed(self, chunk_int16: np.ndarray) -> tuple[bytes | None, float, bool]:
+        """Process one mono int16 chunk. Returns (completed_pcm_or_None, level_0_to_1, is_speaking)."""
+        if chunk_int16.size == 0:
+            return None, 0.0, self.is_speaking
+        arr = chunk_int16.reshape(-1)
+        x = arr.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(x * x)))
+        level = min(1.0, rms * 6.0)
+
+        if not self.is_speaking:
+            if self._calib_samples < self._calib_target:
+                self.noise_floor = (
+                    (self.noise_floor * self._calib_samples + rms * arr.size)
+                    / (self._calib_samples + arr.size)
+                    if self._calib_samples > 0
+                    else rms
+                )
+                self._calib_samples += arr.size
+                self._push_pre_roll(arr)
+                return None, level, False
+
+            if rms >= self.threshold:
+                self._pending.append(arr)
+                self._pending_len += arr.size
+                if self._pending_len >= self.trigger_samples:
+                    self.is_speaking = True
+                    self._utterance = list(self._pre_roll) + list(self._pending)
+                    self._utterance_len = self._pre_roll_len + self._pending_len
+                    self._speech_len = self._pending_len
+                    self._silence_len = 0
+                    self._pre_roll.clear()
+                    self._pre_roll_len = 0
+                    self._pending.clear()
+                    self._pending_len = 0
+            else:
+                self.noise_floor = 0.95 * self.noise_floor + 0.05 * rms
+                if self._pending:
+                    for p in self._pending:
+                        self._push_pre_roll(p)
+                    self._pending.clear()
+                    self._pending_len = 0
+                self._push_pre_roll(arr)
+            return None, level, self.is_speaking
+
+        # Currently inside an utterance
+        self._utterance.append(arr)
+        self._utterance_len += arr.size
+        if rms >= self.threshold * 0.8:
+            self._speech_len += arr.size
+            self._silence_len = 0
+        else:
+            self._silence_len += arr.size
+
+        if self._silence_len >= self.silence_samples or self._utterance_len >= self.max_samples:
+            emitted: bytes | None = None
+            if self._speech_len >= self.min_speech_samples:
+                pcm = np.concatenate(self._utterance, axis=0).astype(np.int16).tobytes()
+                emitted = pcm
+            self._reset_utterance()
+            return emitted, level, False
+
+        return None, level, True
+
+
+class ContinuousVoiceListener:
+    """Open-ended hands-free WASAPI mic listener with auto-VAD and background Parakeet V3 STT."""
+
+    def __init__(self, model_spec: str = "parakeet:v3", silence_ms: int = 1100) -> None:
+        self.model_spec = model_spec
+        self.silence_ms = silence_ms
+        self._stream = None
+        self._lock = threading.Lock()
+        self._running = False
+        self._muted = False
+        self._is_float = False
+        self.sample_rate = SAMPLE_RATE
+        self.active_device_name = ""
+        self.frames_received = 0
+        self._last_level_ts = 0.0
+        self._vad: _VADState | None = None
+        self._stt_queue: queue.Queue[tuple[bytes, int] | None] = queue.Queue()
+        self._stt_thread: threading.Thread | None = None
+        self._watchdog_gen = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+
+    def start(
+        self,
+        *,
+        device_name: str = "",
+        silence_ms: int | None = None,
+        on_level: Callable[[float, bool], None] | None = None,
+        on_transcribing: Callable[[], None] | None = None,
+        on_transcript: Callable[[str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> str:
+        import sounddevice as sd
+
+        with self._lock:
+            if self._running:
+                return self.active_device_name
+            self.frames_received = 0
+            self._last_level_ts = 0.0
+            if silence_ms is not None:
+                self.silence_ms = max(400, int(silence_ms))
+
+        info = resolve_input_device(device_name)
+        dev_idx = info.index if info is not None else None
+        sr = info.sample_rate if info is not None else SAMPLE_RATE
+        label = info.label if info is not None else "Default Microphone"
+        vad = _VADState(sample_rate=sr, silence_ms=self.silence_ms)
+        self._vad = vad
+
+        def _stt_worker() -> None:
+            from freefall.audio import local_speech
+
+            while True:
+                item = self._stt_queue.get()
+                if item is None:
+                    break
+                pcm, item_sr = item
+                try:
+                    if on_transcribing is not None:
+                        on_transcribing()
+                    txt = local_speech._run(self.model_spec, pcm, item_sr).strip()
+                    if txt and on_transcript is not None:
+                        on_transcript(txt)
+                except Exception as exc:
+                    if on_error is not None:
+                        on_error(f"STT error: {exc}")
+
+        self._stt_thread = threading.Thread(target=_stt_worker, name="skyhover-vad-stt", daemon=True)
+        self._stt_thread.start()
+
+        def _make_cb(is_float: bool):
+            def _cb(indata, frames, time_info, status):
+                if not self._running:
+                    return
+                self.frames_received += int(frames)
+                if self._muted:
+                    return
+                raw = indata[:, 0] if indata.ndim > 1 else indata
+                if is_float:
+                    chunk = np.clip(raw.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
+                else:
+                    chunk = raw.astype(np.int16, copy=True)
+                utterance, level, speaking = vad.feed(chunk)
+                if utterance is not None:
+                    self._stt_queue.put((utterance, sr))
+                if on_level is not None:
+                    now = time.monotonic()
+                    if now - self._last_level_ts >= 0.065:
+                        self._last_level_ts = now
+                        try:
+                            on_level(level, speaking)
+                        except Exception:
+                            pass
+
+            return _cb
+
+        last_err: Exception | None = None
+        for dtype, is_float in (("int16", False), ("float32", True)):
+            try:
+                stream = sd.InputStream(
+                    device=dev_idx,
+                    samplerate=sr,
+                    channels=1,
+                    dtype=dtype,
+                    callback=_make_cb(is_float),
+                )
+                with self._lock:
+                    self._stream = stream
+                    self._is_float = is_float
+                    self.sample_rate = sr
+                    self.active_device_name = info.name if info is not None else label
+                    self._running = True
+                    self._watchdog_gen += 1
+                    my_gen = self._watchdog_gen
+                stream.start()
+
+                def _watchdog() -> None:
+                    time.sleep(3.5)
+                    with self._lock:
+                        still_mine = self._running and self._watchdog_gen == my_gen
+                        got_frames = self.frames_received
+                        dev_nm = self.active_device_name or label
+                    if still_mine and got_frames <= 0:
+                        self.stop()
+                        if on_error is not None:
+                            diag = diagnose_recording(dev_nm, 0, 0) or f"Mic '{dev_nm}' returned 0 audio frames."
+                            on_error(diag)
+
+                threading.Thread(target=_watchdog, name="skyhover-vad-watchdog", daemon=True).start()
+                return label
+            except Exception as exc:
+                last_err = exc
+                with self._lock:
+                    self._running = False
+                    self._stream = None
+        self._stt_queue.put(None)
+        raise RuntimeError(f"Could not open mic '{label}' at {sr} Hz: {last_err}")
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            self._watchdog_gen += 1
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        self._stt_queue.put(None)
+
+
+class LocalSpeaker:
+    """Non-blocking Windows SAPI text-to-speech with instant stop and mic auto-mute callback."""
+
+    def __init__(self, on_speaking_changed: Callable[[bool], None] | None = None) -> None:
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._voice = None
+        self._lock = threading.Lock()
+        self._started = False
+        self._stopped = False
+        self._on_speaking_changed = on_speaking_changed
+
+    def set_speaking_callback(self, cb: Callable[[bool], None] | None) -> None:
+        self._on_speaking_changed = cb
+
+    def _notify(self, speaking: bool) -> None:
+        cb = self._on_speaking_changed
+        if cb is not None:
+            try:
+                cb(speaking)
+            except Exception:
+                pass
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            threading.Thread(target=self._run, name="skyhover-tts", daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            import pythoncom
+            import win32com.client
+
+            pythoncom.CoInitialize()
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            with self._lock:
+                self._voice = voice
+            while not self._stopped:
+                text = self._queue.get()
+                if text is None:
+                    break
+                if not text.strip():
+                    continue
+                self._notify(True)
+                try:
+                    voice.Speak(text, 3)  # async + purge
+                    # Wait so we only unmute mic after speech ends (stop() still purges immediately)
+                    voice.WaitUntilDone(30000)
+                except Exception:
+                    pass
+                finally:
+                    if self._queue.empty():
+                        time.sleep(0.25)  # brief acoustic tail grace
+                        self._notify(False)
+        except Exception:
+            self._notify(False)
+        finally:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+    def speak(self, text: str) -> None:
+        if not text or not text.strip():
+            return
+        self._ensure_started()
+        self._queue.put(text.strip())
+
+    def stop(self) -> None:
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        with self._lock:
+            voice = self._voice
+        if voice is not None:
+            try:
+                voice.Speak("", 3)
+            except Exception:
+                pass
+        self._notify(False)
+
+    def shutdown(self) -> None:
+        self._stopped = True
+        self.stop()
+        self._queue.put(None)

@@ -13,6 +13,20 @@
   <img src="docs/images/formation.png" width="840" alt="SkyHover working on the request 'Export this invoice and email it to Dana'. A blue line shows the steps done so far, and purple lines show three helpers looking things up. It says step 2 of 5, about 4 minutes left, next to a red stop button." />
 </p>
 
+<h3 align="center"><a href="https://github.com/Masterboat420/SkyHover/releases/latest/download/SkyHover.exe">⬇ Download SkyHover.exe for Windows</a></h3>
+
+<p align="center">One file, nothing to install. For 64-bit Windows, tested on Windows 11.</p>
+
+## Get Started
+
+1. **[Download SkyHover.exe](https://github.com/Masterboat420/SkyHover/releases/latest/download/SkyHover.exe)** and open it. Prefer a zip with a quick-start guide? [Get SkyHover.zip](https://github.com/Masterboat420/SkyHover/releases/latest/download/SkyHover.zip).
+2. Windows may say **"Windows protected your PC"**, because the app isn't code-signed. If you downloaded it from this page, choose **More info**, then **Run anyway**.
+3. Choose what powers it: a Google account, Claude Code if you already use it, an API key, or a model on your own PC.
+4. Choose **Practice first** to watch it plan without clicking anything, or let it use your PC.
+5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
+
+The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
+
 ---
 
 > [!WARNING]
@@ -69,15 +83,9 @@
 | **Ollama (Local)** | `ollama:qwen2.5vl:7b` (or any vision/text model) | Run Ollama locally (`http://localhost:11434/v1`) |
 | **OpenAI-Compatible Local** | `openai-compatible:<model>` | llama.cpp / LM Studio / vLLM (`http://127.0.0.1:8080/v1`) |
 
-## Quick Start
+## For Developers
 
-### Option A: Prebuilt `SkyHover.exe`
-1. When one is available, download `SkyHover.exe` from this repository's [Releases](https://github.com/Masterboat420/SkyHover/releases) page only, and run it. If there is no release yet, use Option B.
-   *(The build is not signed, so Windows SmartScreen warns about it. Click **More info → Run anyway** only if you got the file from that page.)*
-2. Open **Settings** to verify your detected command-line app (`claude`, `agy`, or `codex`) or enter optional API keys / local server URLs.
-3. On first launch, the local Parakeet V3 speech model downloads automatically into `%USERPROFILE%\.freefall\models`.
-
-### Option B: Run from Source (Windows, Python 3.12 / 3.13)
+### Run from Source (Windows, Python 3.12 / 3.13)
 ```powershell
 git clone https://github.com/Masterboat420/SkyHover.git
 cd SkyHover

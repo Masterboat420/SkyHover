@@ -110,6 +110,16 @@ def _speech() -> str:
     return "speech model loaded"
 
 
+def _natural_voice() -> str:
+    from . import natural_voice
+
+    if not natural_voice.installed():
+        return "ready; downloads on first start"
+    samples = natural_voice.NaturalVoice().speak("Ready.")
+    assert len(samples) > 4000 and abs(samples).max() > 1000
+    return "natural voice works"
+
+
 def _microphone() -> str:
     from .voice import list_input_devices
 
@@ -197,6 +207,7 @@ CHECKS: tuple[tuple[str, Callable[[], str]], ...] = (
     ("speech recognition", _speech),
     ("microphones", _microphone),
     ("spoken answers", _voice_out),
+    ("natural voice", _natural_voice),
     ("controlling the PC", _input),
     ("installed apps", _apps),
     ("Fusion scripts", _fusion),

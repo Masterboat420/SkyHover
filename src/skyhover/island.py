@@ -310,6 +310,7 @@ class Island(QWidget):
         self.result: tuple[bool, str] | None = None
         self.expanded = False
         self.pace = Pace()
+        self.timed_out = False
         self.plan = None
         self._last_step = ""
         self._press: tuple[QPoint, QPoint] | None = None
@@ -626,13 +627,13 @@ class Island(QWidget):
         self.flight.finish(id, ok, text)
         self._work_changed()
 
-    def end_work(self, ok: bool, text: str) -> None:
+    def end_work(self, ok: bool, text: str, *, question: bool = False) -> None:
         self.running = False
         self._pace_timer.stop()
         self.formation.active = False
-        self.show_result(ok, text)
+        self.show_result(ok, text, question=question)
 
-    def show_result(self, ok: bool, text: str) -> None:
+    def show_result(self, ok: bool, text: str, *, question: bool = False) -> None:
         """An answer or a problem gets a card. Nothing to say, or only "Stopped.", is a brief tick."""
         self.result = (ok, text)
         if self._brief():
@@ -644,7 +645,7 @@ class Island(QWidget):
         self.result_icon.setPixmap(pixmap("check" if ok else "alert", 24, GOOD if ok else WARN, 2.3))
         self.result_text.setText(text if len(text) <= 420 else text[:417].rstrip() + "…")
         self.result_text.setToolTip(text if len(text) > 420 else "")
-        self._result_timer.start(min(14000, 3500 + 55 * len(text)))  # time to read it
+        self._result_timer.start(45000 if question else min(14000, 3500 + 55 * len(text)))  # time to read it
         self.sync()
 
     def _brief(self) -> bool:
@@ -670,11 +671,17 @@ class Island(QWidget):
         self.confirm_text.setToolTip(text if hidden > 0 else "")
         self.confirm_reason.setText(reason[:1].upper() + reason[1:])
         self.confirming = True
-        self._confirm_left = CONFIRM_S * 10
+        self.timed_out = False
+        self._confirm_total = self._confirm_left = CONFIRM_S * 10
         self._confirm_timer.start()
         self.ring.holding = self.formation.holding = True
         self.pace.hold(True)
         self.sync()
+
+    def restart_countdown(self, seconds: int) -> None:
+        """The question was only just read out: give the full time to answer."""
+        self._confirm_total = self._confirm_left = seconds * 10
+        self.update()
 
     def decide(self, allowed: bool) -> None:
         """Answer once. Also called when a stop makes the question moot."""
@@ -691,6 +698,7 @@ class Island(QWidget):
         self._confirm_left -= 1
         self.update()
         if self._confirm_left <= 0:
+            self.timed_out = True
             self.decide(False)
 
     def toggle_formation(self) -> None:
@@ -923,7 +931,7 @@ class Island(QWidget):
         tint.setColorAt(1, QColor(245, 249, 253, 226))
         p.fillPath(path, tint)
         if self.confirming:
-            left = self._confirm_left / (CONFIRM_S * 10)
+            left = self._confirm_left / self._confirm_total
             p.fillRect(QRectF(rect.x(), rect.bottom() - 4, rect.width() * left, 4), QColor(10, 122, 255, 150))
         elif self.state == "work" and (share := self.pace.share()) is not None:
             p.fillRect(QRectF(rect.x(), rect.bottom() - 4, rect.width(), 4), QColor(14, 42, 72, 22))

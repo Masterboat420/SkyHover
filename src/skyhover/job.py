@@ -32,6 +32,20 @@ _ASKS_LEAVE_RE = re.compile(
 )
 
 
+_COMMAND_RE = re.compile(
+    r"^\W*(?:please\s+)?(?:open|close|stop|start|find|search|make|build|create|write|type|click|press|send|delete|move|show|play|"
+    r"pause|scroll|zoom|go|run|launch|switch|put|turn|add|remove|save|copy|paste|read|tell|what|who|where|when|why|how|"
+    r"ouvre|ferme|arrête|lance|cherche|trouve|fais|crée|écris|clique|envoie|supprime|montre|joue|mets|ajoute|enregistre|lis|dis|"
+    r"quel|quelle|qui|où|quand|pourquoi|comment)\b",
+    re.I,
+)
+
+
+def is_answer(text: str) -> bool:
+    """Whether words said after a question are likely the answer: short, and not a request of their own."""
+    return len(text.split()) <= 8 and not _COMMAND_RE.match(text)
+
+
 def is_follow_up(text: str) -> bool:
     """Whether a request leans on what came before: "yep, do it", "now make it bigger"."""
     return bool(_FOLLOW_UP_RE.match(text))
@@ -149,6 +163,13 @@ class Job:
     def remember(self, asked: str, outcome: str) -> None:
         self.talk = [*self.talk, Exchange(asked[:400], outcome[:400], time.time())][-MAX_EXCHANGES:]
         self.save()
+
+    def asked(self) -> str:
+        """The question the last reply ended with, if the user may be answering it now."""
+        if not self.talk or time.time() - self.talk[-1].at > 300:
+            return ""
+        text = self.talk[-1].outcome.strip()
+        return text if text.endswith("?") or is_unsure(text) or asks_leave(text) else ""
 
     def talk_block(self) -> str:
         if not self.talk:

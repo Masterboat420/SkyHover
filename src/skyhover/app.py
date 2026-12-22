@@ -119,6 +119,7 @@ def main() -> int:
         ui.open_setup()
     _watch_for_reopening(ui.reopened.emit)
     ui.speech_ready = False
+    ui.may_download = True
     voice.preload_async(
         on_ready=lambda ok, msg: ui._sig_stt_status.emit(ok, msg),
         on_progress=lambda msg: ui._sig_stt_progress.emit(msg),

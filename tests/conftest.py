@@ -2,12 +2,22 @@ import pytest
 
 import skyhover.engine as engine_mod
 from skyhover.apps import InstalledApps
+from skyhover.voice import LocalSpeaker
 
 
 @pytest.fixture(autouse=True)
 def _keep_out_of_the_real_log(tmp_path, monkeypatch):
     """Tests must never write to the user's own ~/.skyhover/skyhover.log."""
     monkeypatch.setattr(engine_mod, "LOG_PATH", tmp_path / "default.log")
+
+
+@pytest.fixture(autouse=True)
+def _stay_silent(monkeypatch):
+    """Tests never make a sound. What would be heard is kept in LocalSpeaker.heard."""
+    heard = []
+    monkeypatch.setattr(LocalSpeaker, "heard", heard, raising=False)
+    monkeypatch.setattr(LocalSpeaker, "_say", lambda self, text, lang, turn: heard.append(text))
+    monkeypatch.setattr(LocalSpeaker, "_tone", staticmethod(lambda kind: heard.append(f"<{kind}>")))
 
 
 @pytest.fixture(autouse=True)

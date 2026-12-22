@@ -34,6 +34,7 @@ class _Card(QFrame):
         words.addWidget(self.status)
         row.addLayout(words, 1)
         for b in buttons:
+            b.setAccessibleDescription(f"{title}. {about}")
             row.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(row)
 
@@ -49,6 +50,8 @@ class SetupWindow(QWidget):
     chosen = Signal(str)
     finished = Signal(bool)
     keys_wanted = Signal()
+    voice_wanted = Signal()
+    announce = Signal(str)
     _states = Signal(str, str)
     _progress = Signal(str)
     _google_done = Signal(str)
@@ -68,7 +71,7 @@ class SetupWindow(QWidget):
         self.pages.addWidget(self._build_accounts())
         self.pages.addWidget(self._build_ready())
         self._states.connect(self._show_states)
-        self._progress.connect(lambda text: self.google.say(text))
+        self._progress.connect(lambda text: (self.google.say(text), self.announce.emit(text)))
         self._google_done.connect(self._on_google_done)
 
     @staticmethod
@@ -105,7 +108,7 @@ class SetupWindow(QWidget):
         for card in (self.google, self.claude, self.key):
             col.addWidget(card)
         col.addStretch()
-        col.addWidget(note("You sign in on Google's own page. SkyHover never sees your password."))
+        col.addWidget(note("You sign in on Google's own page. SkyHover never sees your password. Can't see the screen? Press F2 for voice guidance."))
         self.google_btn.clicked.connect(self._connect_google)
         self.claude_btn.clicked.connect(self._use_claude)
         self.key_btn.clicked.connect(self.keys_wanted)
@@ -127,7 +130,7 @@ class SetupWindow(QWidget):
         for text in (
             "Click the capsule and type, or press the microphone and speak.",
             "Press Esc twice at any time to stop it.",
-            "Speech is recognised on this PC. The first start downloads about 660 MB for that; you can type meanwhile.",
+            "Listening and speaking happen on this PC. The first start downloads about 1 GB for that; you can type meanwhile.",
         ):
             label = note(text, 14.5)
             label.setStyleSheet(f"color: {INK};")
@@ -151,6 +154,12 @@ class SetupWindow(QWidget):
         self.practice_btn.clicked.connect(lambda: self.finished.emit(False))
         self.control_btn.clicked.connect(lambda: self.finished.emit(True))
         return page
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_F2:
+            self.voice_wanted.emit()
+            return
+        super().keyPressEvent(event)
 
     # What is there already -------------------------------------------------------------
 
@@ -218,6 +227,7 @@ class SetupWindow(QWidget):
         if problem:
             self.google_btn.setText("Try again")
             self.google.say(problem, WARN)
+            self.announce.emit(problem)
             return
         self.google.say("Connected.", GOOD)
         self.connected("google")
@@ -228,4 +238,5 @@ class SetupWindow(QWidget):
         self.chosen.emit(account)
         self.pages.setCurrentIndex(1)
         self.show()
+        self.announce.emit("You're connected. How should it start? Use Tab to choose between practising and letting it use your PC, then press Space.")
 

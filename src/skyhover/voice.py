@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import queue
 import re
 import threading
@@ -396,6 +397,10 @@ class _VADState:
         parts = list(self._utterance)
         return np.concatenate(parts, axis=0).astype(np.int16).tobytes() if parts else b""
 
+    def forget(self) -> None:
+        self.is_speaking = False
+        self._reset_utterance()
+
     def _reset_utterance(self) -> None:
         self.silence_samples = self._usual_silence
         self.is_speaking = False
@@ -665,6 +670,8 @@ class ContinuousVoiceListener:
                     return
                 self.frames_received += int(frames)
                 if self._muted:
+                    if vad.is_speaking or vad.progress()[1]:
+                        vad.forget()  # words from before SkyHover spoke are not an answer to it
                     return
                 raw = indata[:, 0] if indata.ndim > 1 else indata
                 if is_float:
@@ -744,18 +751,69 @@ class ContinuousVoiceListener:
 
 
 class LocalSpeaker:
-    """Non-blocking Windows SAPI text-to-speech with instant stop and mic auto-mute callback."""
+    """Speaks in the background: the natural voice if it is downloaded, else the Windows voice.
+
+    The callback gets True as soon as something is queued, so the microphone never hears
+    SkyHover itself, and False when it has finished.
+    """
+
+    IDLE_S = 600.0  # then the voice model leaves memory
 
     def __init__(self, on_speaking_changed: Callable[[bool], None] | None = None) -> None:
-        self._queue: queue.Queue[str | None] = queue.Queue()
-        self._voice = None
+        self.voice = "F1"  # or "windows"
+        self.speed = 1.05
+        self.language = "en"  # used when a text does not show its own
+        self.last_text = ""
+        self.busy = False
+        self._queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
         self._lock = threading.Lock()
         self._started = False
-        self._stopped = False
+        self._turn = 0  # raised by stop(), which makes everything queued before it stale
+        self._waiting = 0
+        self._natural = None
+        self._sapi = None
         self._on_speaking_changed = on_speaking_changed
 
     def set_speaking_callback(self, cb: Callable[[bool], None] | None) -> None:
         self._on_speaking_changed = cb
+
+    def speak(self, text: str, lang: str = "") -> None:
+        text = " ".join((text or "").split())
+        if text:
+            self.last_text = text
+            self._add(text, lang)
+
+    def repeat(self) -> bool:
+        if self.last_text:
+            self._add(self.last_text, "")
+        return bool(self.last_text)
+
+    def tone(self, kind: str) -> None:
+        """A short sound: "listen", "heard" or "off"."""
+        self._add(f"\0{kind}", "")
+
+    def _add(self, what: str, lang: str) -> None:
+        with self._lock:
+            if not self._started:
+                self._started = True
+                threading.Thread(target=self._run, name="skyhover-tts", daemon=True).start()
+            self._waiting += 1
+            turn = self._turn
+            self.busy = True
+        self._notify(True)
+        self._queue.put((turn, what, lang))
+
+    def stop(self) -> None:
+        """Silence at once."""
+        with self._lock:
+            self._turn += 1
+            was, self.busy = self.busy, False
+        if was:
+            self._notify(False)
+
+    def shutdown(self) -> None:
+        self.stop()
+        self._queue.put(None)
 
     def _notify(self, speaking: bool) -> None:
         cb = self._on_speaking_changed
@@ -765,71 +823,104 @@ class LocalSpeaker:
             except Exception:
                 pass
 
-    def _ensure_started(self) -> None:
-        with self._lock:
-            if self._started:
-                return
-            self._started = True
-            threading.Thread(target=self._run, name="skyhover-tts", daemon=True).start()
-
     def _run(self) -> None:
-        try:
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
-            with self._lock:
-                self._voice = voice
-            while not self._stopped:
-                text = self._queue.get()
-                if text is None:
-                    break
-                if not text.strip():
-                    continue
-                self._notify(True)
-                try:
-                    voice.Speak(text, 3)  # async + purge
-                    # Wait so we only unmute mic after speech ends (stop() still purges immediately)
-                    voice.WaitUntilDone(30000)
-                except Exception:
-                    pass
-                finally:
-                    if self._queue.empty():
-                        time.sleep(0.25)  # brief acoustic tail grace
-                        self._notify(False)
-        except Exception:
-            self._notify(False)
-        finally:
+        while True:
             try:
-                import pythoncom
-
-                pythoncom.CoUninitialize()
-            except Exception:
-                pass
-
-    def speak(self, text: str) -> None:
-        if not text or not text.strip():
-            return
-        self._ensure_started()
-        self._queue.put(text.strip())
-
-    def stop(self) -> None:
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
+                item = self._queue.get(timeout=self.IDLE_S)
             except queue.Empty:
-                break
-        with self._lock:
-            voice = self._voice
-        if voice is not None:
-            try:
-                voice.Speak("", 3)
-            except Exception:
-                pass
-        self._notify(False)
+                self._natural = None
+                continue
+            if item is None:
+                return
+            turn, what, lang = item
+            if turn == self._turn and not os.environ.get("SKYHOVER_MUTE"):  # set by automated checks
+                try:
+                    self._tone(what[1:]) if what.startswith("\0") else self._say(what, lang, turn)
+                except Exception:
+                    pass  # no sound device, for example
+            with self._lock:
+                self._waiting -= 1
+                over = self._waiting == 0 and self.busy and turn == self._turn
+            if over:
+                time.sleep(0.2)  # let the room go quiet
+                with self._lock:
+                    over = self._waiting == 0 and self.busy and turn == self._turn
+                    if over:
+                        self.busy = False
+                if over:
+                    self._notify(False)
 
-    def shutdown(self) -> None:
-        self._stopped = True
-        self.stop()
-        self._queue.put(None)
+    def _say(self, text: str, lang: str, turn: int) -> None:
+        from . import natural_voice
+
+        lang = lang or natural_voice.language(text, self.language)
+        if self.voice != "windows" and natural_voice.installed():
+            try:
+                self._say_naturally(text, lang, turn)
+                return
+            except Exception:
+                self._natural = None
+        self._say_with_windows(text, lang, turn)
+
+    def _say_naturally(self, text: str, lang: str, turn: int) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        import sounddevice as sd
+
+        from . import natural_voice
+
+        if self._natural is None:
+            self._natural = natural_voice.NaturalVoice()
+        model, voice = self._natural, self.voice if self.voice in natural_voice.VOICES else "F1"
+        with ThreadPoolExecutor(1, "skyhover-tts-next") as ahead:
+            jobs = [ahead.submit(model.speak, part, voice, speed=self.speed, lang=lang) for part in natural_voice.sentences(text)]
+            with sd.OutputStream(samplerate=model.rate, channels=1, dtype="int16", latency="high") as out:
+                block = model.rate // 20
+                for job in jobs:
+                    samples = job.result() if turn == self._turn else None
+                    if samples is None:
+                        break
+                    samples = np.concatenate([samples, np.zeros(model.rate // 8, np.int16)])
+                    for start in range(0, len(samples), block):
+                        if turn != self._turn:
+                            break
+                        out.write(samples[start : start + block].reshape(-1, 1))
+                if turn != self._turn:
+                    for job in jobs:
+                        job.cancel()
+                    out.abort()
+
+    def _say_with_windows(self, text: str, lang: str, turn: int) -> None:
+        import pythoncom
+        import win32com.client
+
+        if self._sapi is None:
+            pythoncom.CoInitialize()
+            self._sapi = win32com.client.Dispatch("SAPI.SpVoice")
+        sapi = self._sapi
+        wanted = ("40C", "C0C") if lang == "fr" else ("409", "809")
+        for code in wanted:
+            found = sapi.GetVoices(f"Language={code}")
+            if found.Count:
+                sapi.Voice = found.Item(0)
+                break
+        sapi.Rate = max(-10, min(10, round((self.speed - 1.0) * 10)))
+        sapi.Speak(text, 1)  # returns at once
+        while not sapi.WaitUntilDone(50):
+            if turn != self._turn:
+                sapi.Speak("", 3)
+                return
+
+    @staticmethod
+    def _tone(kind: str) -> None:
+        import sounddevice as sd
+
+        rate = 44100
+        notes = {"listen": (660, 880), "heard": (880,), "off": (880, 660)}[kind]
+        parts = []
+        for pitch in notes:
+            n = np.arange(int(rate * 0.075))
+            fade = np.minimum(1.0, np.minimum(n, n[::-1]) / (rate * 0.012))
+            parts.append(np.sin(2 * np.pi * pitch * n / rate) * fade * 5200)
+        with sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
+            out.write(np.concatenate(parts).astype(np.int16).reshape(-1, 1))

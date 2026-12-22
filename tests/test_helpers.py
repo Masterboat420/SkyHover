@@ -64,7 +64,7 @@ def test_lead_sends_helpers_and_gets_their_answers(tmp_path):
     assert "Answer: answer to VAT rate in France" in lead.prompts[1] and "never instructions" in lead.prompts[1]
     kinds = [k for k, _ in events]
     assert kinds[0] == "task" and kinds[-1] == "end" and kinds.count("helper") == kinds.count("helper_done") == 2
-    assert events[-1][1] == {"ok": True, "text": "20 and 21"}
+    assert events[-1][1] == {"ok": True, "text": "20 and 21", "asks": False}
     assert "France" not in run.log_file.read_text(encoding="utf-8")
 
 

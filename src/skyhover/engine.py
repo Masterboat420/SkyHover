@@ -41,7 +41,7 @@ from .apps import installed, words
 from .compat import patch_input_hooks
 from .config import DATA_DIR, FREEFALL_EXE, FREEFALL_WINDOWS_EXE, SkyHoverSettings, short_model
 from . import controls
-from .job import Job, asks_leave, is_follow_up, is_unsure
+from .job import Job, asks_leave, is_answer, is_follow_up, is_unsure
 from .memory import MemoryStore
 from .privacy import hidden, redact_command, redact_message
 from .providers import get_warm_session_status, is_warm_cli_provider, reset_all_warm_sessions, resolve_provider
@@ -49,6 +49,8 @@ from .router import classify_task, run_background_subagent
 from .screen_cache import ScreenCache, format_text_block
 from .uia import UIAElement, _find_target_hwnd, _process_name_for_pid, extract_foreground_uia, focused_is_password
 from .voice import LocalSpeaker
+from .natural_voice import language as spoken_language
+from .wording import end_message, permission, plain_reason, say, shorten
 from .workflows import WorkflowStore, missing_params, render_commands
 
 MAX_IMAGE_EDGE = 1280
@@ -204,7 +206,20 @@ _ENDING = (
     "[ENDING]\n"
     "When an action is finished, write done with no text, and do not narrate with say.\n"
     'Write done "..." only to answer a question the user asked, in one or two short sentences that sound natural '
-    "aloud, or to say what stopped you."
+    "aloud, in the user's language, or to say what stopped you."
+)
+_CANNOT_SEE = (
+    "[THE USER CANNOT SEE THE SCREEN]\n"
+    "Everything you write in done and say is read to them aloud, and it is all they get.\n"
+    "They cannot check your work, so you must: after the last action, end your reply without done. You then see the screen "
+    'again. Only after looking at the result, write done "..." with one or two short sentences: what happened, and what is '
+    "open or selected now.\n"
+    'To ask them something, write done "...?" once, and nothing else.\n'
+    "When they ask what is on the screen, name the program first, then what matters in reading order. When they ask you to read "
+    "something, read it word for word, in full.\n"
+    "Never describe things by colour, position or icon alone; use their names. Tell them about anything unexpected, such as an "
+    "error, a dialog or an advert. When they have to choose, name the options. Do not narrate each step.\n"
+    "Reply in the language the user spoke."
 )
 _KEEP_GOING = (
     "[HOW TO WORK]\n"
@@ -283,6 +298,14 @@ def _early_step(text: str) -> tuple[str, str] | None:
 def _is_question(task: str) -> bool:
     """Whether the user expects an answer rather than only an action."""
     return bool(_QUESTION_RE.search(task.strip()))
+
+
+def _readable(cmd: Command) -> str:
+    """A step on the permission card: names instead of numbers and coordinates."""
+    title = str((cmd.args.get("element") or {}).get("title") or "")
+    if title:
+        return f'Fill in "{title}"' if "text" in cmd.args else f'Click "{title}"'
+    return describe_command(cmd)
 
 
 def _step_text(cmd: Command, controls: Sequence[tuple[str, int, int]] = ()) -> str:
@@ -922,6 +945,8 @@ class SkyHoverEngine:
         self._early_seen: tuple[str, str] | None = None
         self._early_done: list[tuple[str, str]] = []  # (command, what to tell the model)
         self._pushed = False  # the model wanted to ask first, so risky steps are confirmed even in YOLO mode
+        self.spoken_request = ""  # the open permission question, for saying it aloud
+        self.speaker_language = "en"  # the language of the last request
         self._problem = ""  # why the last command failed, in words for the user
         self._open_failed = False
         self._bg_jobs = 0
@@ -1175,7 +1200,7 @@ class SkyHoverEngine:
                 self._toast(f"🤖 Sub-agent #{job_id} done ({dt:.1f}s)", "emerald")
                 self.cb.on_activity("helper_done", {"id": job_id, "ok": True, "text": result})
                 if self.settings.speak_answers:
-                    self.speaker.speak(result[:220])
+                    self.speaker.speak(shorten(result, 600))
                 if self.settings.persistent_memory and result.strip():
                     try:
                         self.memory.add_note(f"Research ({clean[:60]}): {result[:220]}", app="subagent")
@@ -1261,6 +1286,11 @@ class SkyHoverEngine:
         if risky or self.settings.safety_mode == "safety":
             reason = f"runs a script in Fusion that uses {', '.join(risky)}" if risky else "runs a script in Fusion"
             self.cb.on_state("confirm", "Approve: Fusion script")
+            self.spoken_request = (
+                f"Est-ce que je peux exécuter un script de {lines} lignes dans Fusion ? "
+                if self.speaker_language == "fr"
+                else f"May I run a script of {lines} lines in Fusion? "
+            ) + say("yes_no", self.speaker_language)
             allowed = self.cb.on_approval is not None and await self.cb.on_approval(f"Fusion script, {lines} lines:\n{code}", reason)
             if not allowed:
                 return fusion.Result(False, error="the user did not allow this script; do it another way or stop and say so")
@@ -1413,8 +1443,19 @@ class SkyHoverEngine:
         self.cb.on_activity("say", {"text": text})
         self._log("say", text)
         self._toast(text, "cyan")
-        if self.settings.speak_answers and self.settings.mode == "guide":  # guiding happens out loud
+        if self.settings.eyes_free or (self.settings.speak_answers and self.settings.mode == "guide"):  # guiding happens out loud
             self.speaker.speak(text)
+
+    def _speak_end(self, ok: bool, text: str, said: str, *, wanted: bool) -> None:
+        """How a request ended, out loud: questions and answers always, everything with voice guidance."""
+        if self.settings.eyes_free:
+            if self._killswitch.stopped:
+                text = say("stopped", self.speaker_language) if end_message(text) == "Stopped." else end_message(text)
+            elif text == said != "":
+                return  # it was read when it was said
+            self.speaker.speak(shorten(end_message(text)) or say("done", self.speaker_language))
+        elif text and wanted and self.settings.speak_answers:
+            self.speaker.speak(shorten(end_message(text)))
 
     async def _confirm_callback(self, cmd: Command, verdict: Verdict) -> bool:
         if self.settings.mode in ("dry-run", "guide"):
@@ -1426,8 +1467,9 @@ class SkyHoverEngine:
         if self.cb.on_approval is None:
             return False
         self.cb.on_state("confirm", f"Approve: {describe_command(cmd)}")
+        self.spoken_request = permission(cmd, verdict.reason or "", self.speaker_language)
         try:
-            approved = await self.cb.on_approval(describe_command(cmd), verdict.reason or "Sensitive action")
+            approved = await self.cb.on_approval(_readable(cmd), plain_reason(verdict.reason or "Sensitive action"))
         except Exception:
             approved = False
         self.cb.on_state("acting" if approved else "paused", "Approved" if approved else "Denied")
@@ -1559,6 +1601,7 @@ class SkyHoverEngine:
         self._pushed = False
         feedback_lines: list[str] = []
         try:
+            self.speaker_language = self.speaker.language = spoken_language(task_text, self.speaker_language)
             self.cb.on_activity("task", {"title": task_text})
             self.cb.on_state("thinking", task_text[:60])
             self._log("user", f"> {task_text}")
@@ -1657,6 +1700,8 @@ class SkyHoverEngine:
             goes_on = is_follow_up(task_text) or (
                 self.job.model == hard_spec != "" and bool(self.job.open_steps()) and len(task_text.split()) >= 6
             )
+            answering = self.job.asked() if is_answer(task_text) else ""
+            goes_on = goes_on or bool(answering)
             if self.job.talk and self.job.model and goes_on:
                 active_provider_spec = self.job.model  # whoever has been doing it knows the most
             if hard_spec and active_provider_spec != hard_spec and is_hard(task_text, self.last_app):
@@ -1793,7 +1838,7 @@ class SkyHoverEngine:
                         ctx_text += "\n\n" + _KEEP_GOING
                         if hard_spec and active_provider_spec != hard_spec:
                             ctx_text += "\n" + _STRONGER
-                    ctx_text += "\n\n" + _ENDING
+                    ctx_text += "\n\n" + (_CANNOT_SEE if self.settings.eyes_free else _ENDING)
                 fresh = took_over or turn > 1 and is_warm_cli_provider(active_provider_spec) and not get_warm_session_status(active_provider_spec)[0]
                 if plan := self.job.plan_block():
                     if not own_plan:
@@ -1802,7 +1847,8 @@ class SkyHoverEngine:
                 if turn == 1 and (shelved := self.job.shelved_block()):
                     ctx_text = shelved + "\n\n" + ctx_text
                 if (turn == 1 or fresh) and (talk := self.job.talk_block()):
-                    ctx_text = f"{talk}\nThe new request may refer to this.\n\n{ctx_text}"
+                    note = "You ended with a question, so the new request is probably the answer to it." if answering else "The new request may refer to this."
+                    ctx_text = f"{talk}\n{note}\n\n{ctx_text}"
                 if turn == 1 and (early := self._early_done):
                     recorded.extend(cmd for cmd, _what in early if cmd.startswith("open") and cmd not in recorded)
                     ctx_text += "\n\n[ALREADY DONE while the user was speaking, do not repeat]\n" + "\n".join(w for _c, w in early)
@@ -2057,6 +2103,13 @@ class SkyHoverEngine:
                         turn -= 1
                     continue
 
+                asked_now = said if any(c.verb == "say" for c in turn_cmds) and (said.endswith("?") or is_unsure(said) or asks_leave(said)) else ""
+                if asked_now and not (acted or hit_done or look or carry_on or helpers) and step_ok:
+                    # A question said without done: wait for the user instead of going round again
+                    if live and nudges < MAX_NUDGES and not idle_since_nudge:
+                        carry_on = self._why_carry_on("", said, own_plan=own_plan, question=question, task=task_text)
+                    if not carry_on:
+                        done_text, hit_done = said, True
                 if carry_on and step_ok and not self._killswitch.stopped:
                     nudges += 1
                     idle_since_nudge = True
@@ -2188,10 +2241,11 @@ class SkyHoverEngine:
                     ran_out = "I ran out of steps before finishing. Ask me to carry on, or for a smaller part of it."
                     end_text = end_text or said or self._problem or ran_out
                 needs_user = not ok and end_text == said != ""
-                if end_text and self.settings.speak_answers and self.settings.mode != "guide":
-                    if (ok and question) or (needs_user and not self._killswitch.stopped):
-                        self.speaker.speak(end_text[:400])
-                self.cb.on_activity("end", {"ok": ok, "text": end_text})
+                # Ends with a question to the user, whatever they had asked for
+                asks = not self._killswitch.stopped and (needs_user or end_text.rstrip().endswith("?") or is_unsure(end_text) or asks_leave(end_text))
+                if self.settings.mode != "guide":
+                    self._speak_end(ok, end_text, said, wanted=asks or (ok and question))
+                self.cb.on_activity("end", {"ok": ok, "text": end_text, "asks": bool(end_text) and asks})
                 if self._killswitch.stopped:
                     self.cb.on_state("paused", self._killswitch.reason or "Stopped")
                     self._toast(f"Stopped: {self._killswitch.reason}", "amber")

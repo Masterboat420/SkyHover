@@ -144,6 +144,9 @@ class Group(QFrame):
         row.addLayout(words, 1)
         for control in controls:
             row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+            if not control.accessibleName() and not isinstance(control, QPushButton):
+                control.setAccessibleName(title)
+            control.setAccessibleDescription(" ".join(filter(None, (title if isinstance(control, QPushButton) else "", about))))
         outer.addLayout(row)
         self._col.addWidget(holder)
         return holder
@@ -327,8 +330,6 @@ class SettingsWindow(QWidget):
             "Keeps it out of all screenshots and videos. NVIDIA refuses to record at all while this is on.",
             self.capture_switch,
         )
-        self.tts_switch = Switch(name="Read answers aloud")
-        g.row("Read answers aloud", "When you ask a question. Finished actions stay silent.", self.tts_switch)
         col.addWidget(g)
         g = Group()
         for keys, what in (
@@ -374,6 +375,32 @@ class SettingsWindow(QWidget):
         self.voice_status = note("Speech is recognised on this PC. Getting the speech model ready…")
         self.voice_status.setContentsMargins(4, 0, 0, 0)
         col.addWidget(self.voice_status)
+        col.addWidget(self._heading("How it speaks"))
+        g = Group()
+        self.guide_switch = Switch(name="Voice guidance")
+        g.row(
+            "Voice guidance",
+            "For using the PC without seeing the screen. Reads everything aloud, says what happened after each request, "
+            "listens for your answers and asks before risky steps.",
+            self.guide_switch,
+        )
+        self.tts_switch = Switch(name="Read answers and questions aloud")
+        g.row("Read answers and questions aloud", "Finished actions stay silent.", self.tts_switch)
+        self.voice_combo = Combo("Voice", 200)
+        for kind, letter in (("Female", "F"), ("Male", "M")):
+            for n in range(1, 6):
+                self.voice_combo.addItem(f"{kind} {n}", f"{letter}{n}")
+        self.voice_combo.addItem("Windows voice", "windows")
+        self.hear_btn = button("Hear it")
+        g.row("Voice", "Speaks English and French.", self.hear_btn, self.voice_combo)
+        self.speed_combo = Combo("Speaking speed", 200)
+        for label, speed in (("Slow", 0.85), ("Normal", 1.05), ("Fast", 1.35), ("Very fast", 1.7)):
+            self.speed_combo.addItem(label, speed)
+        g.row("Speed", "", self.speed_combo)
+        col.addWidget(g)
+        self.say_status = note("Both speaking and listening happen on this PC.")
+        self.say_status.setContentsMargins(4, 0, 0, 0)
+        col.addWidget(self.say_status)
         col.addStretch()
 
     def _privacy(self) -> None:

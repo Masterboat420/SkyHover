@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import re
 import sys
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QListWidgetItem, QMenu
 
 from freefall.capture.displays_win import list_displays
 
-from . import accounts, fusion
+from . import accounts, fusion, natural_voice
 from .config import (
     KEYS_PATH,
     LOGO_ICO_PATH,
@@ -34,6 +35,7 @@ from .settings_window import SettingsWindow
 from .setup_window import SetupWindow
 from .theme import pixmap
 from .voice import ContinuousVoiceListener, VoiceRecorder, diagnose_recording, list_input_devices, test_microphone
+from .wording import end_message, guidance_switch, say, spoken_time, wants_repeat, yes_or_no
 from .workflows import WorkflowStore
 
 _VOICE_STOP_PHRASES = frozenset({"stop", "cancel", "abort", "never mind", "nevermind", "pause", "shut up",
@@ -68,16 +70,12 @@ COMMANDS = (
 )
 
 
-def end_message(text: str) -> str:
-    """The engine's stop reasons in everyday words; anything else unchanged."""
-    if text.startswith("User took over input"):
-        return "I stopped because you used the mouse or keyboard."
-    if re.search(r"failed to authenticate|not (?:signed|logged) in|login (?:has )?expired|please (?:run )?/?login|unauthenticated", text, re.I):
-        who = "Claude Code" if "claude" in text.lower() else "Google" if "antigravity" in text.lower() else "your model"
-        return f"The sign-in for {who} has run out. Sign in again: Settings > Models > Accounts."
-    if "CLI" in text and "not found" in text:
-        return "The app for this model isn't on this PC. Choose an account in Settings > Models > Accounts."
-    return {"Esc pressed twice": "Stopped.", "Stopped": "Stopped."}.get(text, text)
+def screen_reader_running() -> bool:
+    """Whether Narrator, NVDA, JAWS or similar is on: then it reads SkyHover's windows, and we should not."""
+    on = ctypes.c_int(0)
+    if sys.platform == "win32":
+        ctypes.WinDLL("user32").SystemParametersInfoW(0x46, 0, ctypes.byref(on), 0)
+    return bool(on.value)
 
 
 def make_tray_icon() -> QIcon:
@@ -121,6 +119,8 @@ class SkyHoverUI(QObject):
     _sig_vad_level = Signal(float, bool)
     _sig_vad_transcribing = Signal()
     _sig_vad_begin = Signal()
+    _sig_speaking = Signal(bool)
+    _sig_voice_model = Signal(str)
     _sig_vad_partial = Signal(str)
     _sig_vad_pause = Signal(str)
     _sig_vad_resume = Signal()
@@ -150,7 +150,9 @@ class SkyHoverUI(QObject):
         self.keys_path = keys_path
         self.voice = voice or VoiceRecorder("parakeet:v3")
         self.listener = ContinuousVoiceListener("parakeet:v3", silence_ms=settings.vad_silence_ms)
-        self.engine.speaker.set_speaking_callback(self.listener.set_muted)
+        self.speaker = self.engine.speaker
+        self.speaker.set_speaking_callback(self._speaking_changed)
+        self.speaker.voice, self.speaker.speed = settings.voice_name, settings.voice_speed
         self.island = Island()
         self.window = SettingsWindow()
         self.window.setWindowIcon(make_tray_icon())
@@ -159,6 +161,18 @@ class SkyHoverUI(QObject):
         self.setup: SetupWindow | None = None
         self.speech_ready = True  # the app sets this to False while the speech model loads
         self._speech_note = ""
+        self._by_voice = False  # the last request was spoken, so an answer probably is too
+        self._spoken_answer = False
+        self._fetching = False
+        self._wants_answer = False  # a question was asked; listen once it has been read
+        self._answer_mic = False  # the microphone was opened only for that answer
+        self._question = ""  # the open yes-or-no question, as it was read
+        self._told_at = 0  # seconds of thinking at the last spoken update
+        self._told_step = ""
+        self.may_download = False  # the app allows fetching the voice model
+        self._answer_timer = QTimer(self)
+        self._answer_timer.setSingleShot(True)
+        self._answer_timer.timeout.connect(self._stop_waiting_for_answer)
         self._choice = None  # what to do with the answer to our own question
         self._fusion_offered = False
         self._mic_label = ""
@@ -175,6 +189,7 @@ class SkyHoverUI(QObject):
         self._connect_settings()
         self._connect_island()
         self._connect_engine()
+        QApplication.instance().focusChanged.connect(self._read_focus)
         if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
             self._setup_tray()
         if enable_hotkey and sys.platform == "win32":
@@ -190,6 +205,8 @@ class SkyHoverUI(QObject):
         self.island.sync(animate=False)
 
     def close(self) -> None:
+        with contextlib.suppress(RuntimeError, TypeError):
+            QApplication.instance().focusChanged.disconnect(self._read_focus)
         self._release_hotkeys()
         if self.listener.is_running:
             self.listener.stop()
@@ -233,6 +250,9 @@ class SkyHoverUI(QObject):
         self._sig_vad_transcribing.connect(lambda: self._listening_text("One moment"))
         self._sig_vad_transcript.connect(self._on_vad_transcript)
         self._sig_vad_begin.connect(self.engine.begin_speech)
+        self._sig_vad_begin.connect(self._answer_timer.stop)
+        self._sig_speaking.connect(self._on_speaking)
+        self._sig_voice_model.connect(self.window.say_status.setText)
         self._sig_vad_partial.connect(self._on_words)
         self._sig_vad_pause.connect(self._on_pause)
         self._sig_vad_resume.connect(self.engine.drop_prepared)
@@ -283,6 +303,10 @@ class SkyHoverUI(QObject):
         w.mic_combo.currentIndexChanged.connect(lambda: self._save(mic_device=str(w.mic_combo.currentData() or "")))
         w.hands_free_switch.toggled.connect(self._on_hands_free)
         w.ahead_switch.toggled.connect(self._on_work_ahead)
+        w.guide_switch.toggled.connect(self._on_guidance)
+        w.voice_combo.currentIndexChanged.connect(self._on_voice_choice)
+        w.speed_combo.currentIndexChanged.connect(self._on_voice_choice)
+        w.hear_btn.clicked.connect(lambda: self.speaker.speak(say("sample", self.engine.speaker_language)))
         w.refresh_mic_btn.clicked.connect(self._fill_mics)
         w.test_mic_btn.clicked.connect(self._test_mic)
         w.memory_switch.toggled.connect(self._on_memory)
@@ -318,6 +342,9 @@ class SkyHoverUI(QObject):
         w.tts_switch.setChecked(s.speak_answers)
         w.hands_free_switch.setChecked(s.hands_free_voice)
         w.ahead_switch.setChecked(s.work_ahead)
+        w.guide_switch.setChecked(s.eyes_free)
+        w.voice_combo.pick(s.voice_name)
+        w.speed_combo.pick(min((w.speed_combo.itemData(i) for i in range(w.speed_combo.count())), key=lambda v: abs(v - s.voice_speed)))
         w.memory_switch.setChecked(s.persistent_memory)
         w.cache_switch.setChecked(s.screen_cache)
         w.blocked_edit.setText(", ".join(s.cache_blocked_apps))
@@ -537,6 +564,145 @@ class SkyHoverUI(QObject):
     def _on_moved(self, x: int, y: int) -> None:
         self._save(island_pos=[x, y])
 
+    # Speaking and being answered ------------------------------------------------------
+
+    def _speaking_changed(self, speaking: bool) -> None:  # from any thread
+        self.listener.set_muted(speaking)
+        self._sig_speaking.emit(speaking)
+
+    def _on_speaking(self, speaking: bool) -> None:
+        if speaking or self.speaker.busy:
+            return
+        if self.island.confirming:
+            self.island.restart_countdown(60 if self.settings.eyes_free else 30)  # time to answer, not to listen
+        if self._wants_answer:
+            self._listen_for_answer()
+
+    def _expect_answer(self) -> None:
+        """A question is open. Listen as soon as it has been read, if the user is using their voice."""
+        self._wants_answer = True
+        if not self.speaker.busy:
+            self._listen_for_answer()
+
+    def _listen_for_answer(self) -> None:
+        self._wants_answer = False
+        if self.listener.is_running or self.voice.is_recording or self._mic_opening or not self.speech_ready:
+            return
+        if not (self.settings.eyes_free or self._by_voice):
+            return
+        self._answer_mic = True
+        self._answer_timer.start(45000 if self.settings.eyes_free else 25000)
+        self._start_listener()
+
+    def _stop_waiting_for_answer(self) -> None:
+        if self._answer_mic:
+            self._mic_off()
+
+    def _answered(self) -> None:
+        """The question is settled: close a microphone that was opened only for it."""
+        self._wants_answer = False
+        if self._answer_mic:
+            self._mic_off()
+
+    def _take_answer(self, text: str) -> bool:
+        """Use spoken words as the answer to an open yes-or-no question. True if there was one."""
+        if not self.island.confirming:
+            return False
+        lang = self.engine.speaker_language
+        if wants_repeat(text):
+            self.speaker.speak(self._question)
+        elif (answer := yes_or_no(text, lang)) is None:
+            self.speaker.speak(say("unclear", lang))
+        else:
+            self._spoken_answer = True
+            self.speaker.speak(say("allowed" if answer else "refused", lang))
+            self.island.decide(answer)
+        return True
+
+    def _ask_aloud(self, question: str) -> None:
+        self._question = question
+        self._spoken_answer = False
+        if self.settings.speak_answers or self.settings.eyes_free:
+            self.speaker.speak(question)
+        self._expect_answer()
+
+    def _on_guidance(self, on: bool) -> None:
+        """Voice guidance: everything is spoken, and risky steps are always asked about."""
+        if on == self.settings.eyes_free:
+            return
+        self._save(eyes_free=on)
+        self.window.guide_switch.setChecked(on)
+        if on:
+            self._on_safety(True)
+            self.window.safety_switch.setChecked(True)
+        self.speaker.speak(say("guide_on" if on else "guide_off", self.engine.speaker_language))
+
+    def _on_voice_choice(self) -> None:
+        w = self.window
+        self._save(voice_name=str(w.voice_combo.currentData()), voice_speed=float(w.speed_combo.currentData()))
+        self.speaker.voice, self.speaker.speed = self.settings.voice_name, self.settings.voice_speed
+        self.fetch_voice()
+
+    def fetch_voice(self) -> None:
+        """Download the natural voice once, in the background. Windows' voice speaks until then."""
+        if not self.may_download or self._fetching or self.settings.voice_name == "windows" or natural_voice.installed():
+            return
+        self._fetching = True
+
+        def _work() -> None:
+            last = [-1]
+
+            def _progress(share: float) -> None:
+                if (percent := int(share * 100)) != last[0]:
+                    last[0] = percent
+                    self._sig_voice_model.emit(f"Downloading the natural voice, {percent}% of {natural_voice.SIZE_MB} MB. Until then you hear the Windows voice.")
+
+            try:
+                natural_voice.install(_progress)
+                self._sig_voice_model.emit("The natural voice is ready. It runs on this PC.")
+            except Exception:
+                self._sig_voice_model.emit("The natural voice didn't download. SkyHover tries again next time; until then you hear the Windows voice.")
+            finally:
+                self._fetching = False
+
+        threading.Thread(target=_work, name="skyhover-voice-model", daemon=True).start()
+
+    def _guide_activity(self, kind: str, data: dict) -> None:
+        """Progress for someone who cannot see the island."""
+        lang = self.engine.speaker_language
+        if kind == "task":
+            self._told_at, self._told_step = 0, ""
+            self.speaker.tone("heard")
+        elif kind == "plan" and data["progress"] and data["progress"][2] != self._told_step:
+            n, total, what = data["progress"]
+            if total > 1 and (self._told_step or n > 1):  # not while the plan is still being written
+                self.speaker.speak(say("step", lang, n=n, total=total, what=what))
+            self._told_step = what
+        elif kind == "thinking":
+            seconds = int(self.island.pace.elapsed())
+            if seconds - self._told_at >= 30 and not self.speaker.busy:
+                self._told_at = seconds
+                if data.get("stalled"):
+                    self.speaker.speak(say("quiet", lang, who=self._lead))
+                else:
+                    time_text = spoken_time(seconds)
+                    self.speaker.speak(say("still", lang, time=time_text.replace("seconds", "secondes") if lang == "fr" else time_text))
+
+    def _read_focus(self, _old, new) -> None:
+        """Read the control the keyboard is on in SkyHover's own windows, unless a screen reader does."""
+        if new is None or not self.settings.eyes_free or screen_reader_running():
+            return
+        if new.window() not in (self.window, self.setup):
+            return
+        name = new.accessibleName() or (new.text() if hasattr(new, "text") else "")
+        state = ""
+        if hasattr(new, "isCheckable") and new.isCheckable():
+            state = "on" if new.isChecked() else "off"
+        elif hasattr(new, "currentText"):
+            state = new.currentText()
+        self.speaker.stop()
+        self.speaker.speak(". ".join(filter(None, (name, state, new.accessibleDescription()))), "en")
+
     # First start ---------------------------------------------------------------------
 
     def open_setup(self) -> None:
@@ -546,8 +712,12 @@ class SkyHoverUI(QObject):
             self.setup.chosen.connect(self._use_account)
             self.setup.finished.connect(self._finish_setup)
             self.setup.keys_wanted.connect(lambda: self.window.open("Keys"))
+            self.setup.announce.connect(lambda text: self.speaker.speak(text, "en") if self.settings.eyes_free else None)
+            self.setup.voice_wanted.connect(lambda: self._on_guidance(not self.settings.eyes_free))
             self.engine.exclude_hwnds.append(int(self.setup.winId()))
         self.setup.open()
+        if not self.settings.setup_done and not self.settings.eyes_free and not screen_reader_running():
+            self.speaker.speak(say("welcome", "en"), "en")
 
     def _use_account(self, account: str) -> None:
         main, hard, helper = (
@@ -567,6 +737,7 @@ class SkyHoverUI(QObject):
         if self.setup:
             self.setup.close()
         self.engine.warm_up_provider()
+        self.fetch_voice()
         self.open_ask()
 
     # Asking ----------------------------------------------------------------------
@@ -634,10 +805,21 @@ class SkyHoverUI(QObject):
         else:
             self.submit(command)
 
-    def submit(self, text: str) -> None:
+    def submit(self, text: str, *, by_voice: bool = False) -> None:
         """Run a request or a /command."""
         text = text.strip()
         if not text:
+            return
+        self._by_voice = by_voice
+        self._answered()
+        if (guide := guidance_switch(text)) is not None or wants_repeat(text):
+            self.engine.drop_prepared()
+            self.island.input.clear()
+            self.close_ask()
+            if guide is not None:
+                self._on_guidance(guide)
+            elif not self.speaker.repeat():
+                self.speaker.speak(say("nothing_said", self.engine.speaker_language))
             return
         self.island.input.clear()
         self.close_ask()
@@ -732,11 +914,14 @@ class SkyHoverUI(QObject):
         if not self.island.isVisible():
             self.island.show()
         self.island.ask_permission(text, reason, title=title, yes=yes, no=no)
+        self._ask_aloud(f"{title} {text} {say('yes_no', 'en')}")
 
     # A run -------------------------------------------------------------------------
 
     def _on_activity(self, kind: str, data: dict) -> None:
         i = self.island
+        if self.settings.eyes_free:
+            self._guide_activity(kind, data)
         if kind == "task":
             self._lead = short_model(self.settings.provider)
             i.start_work(data["title"], usual=self._usual_pace())
@@ -770,7 +955,10 @@ class SkyHoverUI(QObject):
         elif kind == "end":
             i.decide(False)  # a stop also answers an open question
             self._learn_pace()
-            i.end_work(data["ok"], end_message(data["text"]))
+            asks = data.get("asks", False)
+            i.end_work(data["ok"], end_message(data["text"]), question=asks)
+            if asks:
+                self._expect_answer()
 
     def _usual_pace(self) -> float:
         known = self.settings.step_pace if isinstance(self.settings.step_pace, dict) else {}
@@ -814,8 +1002,15 @@ class SkyHoverUI(QObject):
             self.island.show()
         self._remember_window()
         self.island.ask_permission(cmd_text, reason)
+        self._ask_aloud(self.engine.spoken_request)
 
     def _on_decided(self, allowed: bool) -> None:
+        self._answered()
+        if not self._spoken_answer:
+            self.speaker.stop()  # answered by hand, perhaps before the question was read to the end
+            if self.island.timed_out and (self.settings.eyes_free or self._by_voice):
+                self.speaker.speak(say("no_answer", self.engine.speaker_language))
+        self._question = ""
         choice, self._choice = self._choice, None
         pending, self._pending_approval = self._pending_approval, None
         if self.island.isActiveWindow():
@@ -896,43 +1091,55 @@ class SkyHoverUI(QObject):
     def toggle_voice(self) -> None:
         if self._mic_opening:
             return
+        if self.speaker.busy:  # the user wants to talk, not listen
+            self.speaker.stop()
+            if self.listener.is_running:
+                return
         if not self.speech_ready and not self.listener.is_running and not self.voice.is_recording:
             percent = re.search(r"\d+%", self._speech_note)
             done = f" ({percent[0]} downloaded)" if percent else ""
             self.close_ask()
-            self.island.show_result(False, f"Speech recognition is still getting ready{done}. You can type in the meantime.")
+            wait = f"Speech recognition is still getting ready{done}. You can type in the meantime."
+            self.island.show_result(False, wait)
+            if self.settings.eyes_free:
+                self.speaker.speak(wait, "en")
             return
         if self.settings.hands_free_voice:
             if self.listener.is_running:
                 self._mic_off()
                 return
-            live = (
-                {
-                    "on_begin": self._sig_vad_begin.emit,
-                    "on_partial": self._sig_vad_partial.emit,
-                    "on_pause": self._sig_vad_pause.emit,
-                    "on_resume": self._sig_vad_resume.emit,
-                }
-                if self.settings.work_ahead
-                else {}
-            )
-            self._open_mic(
-                lambda: self.listener.start(
-                    device_name=self.settings.mic_device,
-                    silence_ms=self.settings.vad_silence_ms,
-                    on_level=self._sig_vad_level.emit,
-                    on_transcribing=self._sig_vad_transcribing.emit,
-                    on_transcript=self._sig_vad_transcript.emit,
-                    on_error=self._sig_voice_error.emit,
-                    **live,
-                )
-            )
+            self._answer_mic = False
+            self._start_listener()
         elif self.voice.is_recording:
             self._finish_recording()
         else:
             self._open_mic(
                 lambda: self.voice.start(device_name=self.settings.mic_device, on_level=self._sig_voice_level.emit)
             )
+
+    def _start_listener(self) -> None:
+        """Open the hands-free microphone."""
+        live = (
+            {
+                "on_begin": self._sig_vad_begin.emit,
+                "on_partial": self._sig_vad_partial.emit,
+                "on_pause": self._sig_vad_pause.emit,
+                "on_resume": self._sig_vad_resume.emit,
+            }
+            if self.settings.work_ahead
+            else {}
+        )
+        self._open_mic(
+            lambda: self.listener.start(
+                device_name=self.settings.mic_device,
+                silence_ms=self.settings.vad_silence_ms,
+                on_level=self._sig_vad_level.emit,
+                on_transcribing=self._sig_vad_transcribing.emit,
+                on_transcript=self._sig_vad_transcript.emit,
+                on_error=self._sig_voice_error.emit,
+                **live,
+            )
+        )
 
     def _open_mic(self, start) -> None:
         self._mic_opening = True
@@ -952,7 +1159,8 @@ class SkyHoverUI(QObject):
             self.listener.stop()
         if self.voice.is_recording:
             self.voice.stop_and_get_pcm()
-        self._mic_opening = False
+        self._mic_opening = self._answer_mic = False
+        self._answer_timer.stop()
         self.engine.drop_prepared()
         self.island.set_listening(False)
 
@@ -972,6 +1180,8 @@ class SkyHoverUI(QObject):
         threading.Thread(target=_worker, name="skyhover-stt", daemon=True).start()
 
     def _on_voice_started(self, label: str) -> None:
+        if self.settings.eyes_free or self._answer_mic:
+            self.speaker.tone("listen")
         self._mic_opening = False
         self._mic_label = label
         self._listening_text("Listening")
@@ -983,6 +1193,8 @@ class SkyHoverUI(QObject):
 
     def _on_words(self, text: str) -> None:
         """Words so far, while the user speaks."""
+        if self.island.confirming:
+            return
         if self.engine.is_running:
             if text.lower().strip(" .,!?") in _VOICE_STOP_PHRASES:
                 self.engine.stop("Stopped by voice")  # no need to wait for the pause
@@ -993,6 +1205,8 @@ class SkyHoverUI(QObject):
     def _on_pause(self, text: str) -> None:
         """Probably the whole request: start on it, without any effect until it is final."""
         self._on_words(text)
+        if self.island.confirming or wants_repeat(text) or guidance_switch(text) is not None:
+            return
         if not self.engine.is_running and text.lower().strip(" .,!?") not in _VOICE_STOP_PHRASES:
             self.engine.prepare(text)
 
@@ -1002,18 +1216,22 @@ class SkyHoverUI(QObject):
         if not clean:
             self.engine.drop_prepared()
             return
+        if self._take_answer(clean):
+            return
         if self.engine.is_running:
             if clean.lower().strip(" .,!?") in _VOICE_STOP_PHRASES:
                 self.engine.stop("Stopped by voice")
             else:
                 self._append_log("warn", f"Still working, so I ignored: {clean}")
             return
-        self.submit(clean)
+        self.submit(clean, by_voice=True)
 
     def _on_voice_text(self, text: str) -> None:
         self.island.set_listening(False)
+        if text.strip() and self._take_answer(text):
+            return
         if text.strip():
-            self.submit(text)
+            self.submit(text, by_voice=True)
         else:
             self.island.show_result(False, "I didn't hear anything.")
 
@@ -1022,6 +1240,8 @@ class SkyHoverUI(QObject):
         self.engine._log("error", f"Voice: {message}")
         if not self.island.running:
             self.island.show_result(False, message)
+        if self.settings.eyes_free:
+            self.speaker.speak(message, "en")
 
     def _test_mic(self) -> None:
         self.window.test_mic_btn.setEnabled(False)
@@ -1040,6 +1260,8 @@ class SkyHoverUI(QObject):
 
     def _on_stt_status(self, ok: bool, message: str) -> None:
         self.speech_ready = True  # or it failed, and trying shows why
+        if self.settings.setup_done:
+            self.fetch_voice()
         self.window.voice_status.setText("Speech is recognised on this PC. Ready." if ok else f"Voice isn't ready: {message}")
         self.engine._log("info" if ok else "error", f"Voice: {message}")  # also in the log file
 

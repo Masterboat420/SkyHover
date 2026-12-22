@@ -116,7 +116,10 @@ class SkyHoverSettings:
     display_mode: str = "active"  # "active" | "1" | "2" | ...
     adaptive_wait: bool = True  # stop wait early once screen settles
     show_toast: bool = True  # sleek non-intrusive pill toast on active monitor
-    speak_answers: bool = True  # read answers to questions aloud; finished actions stay silent
+    speak_answers: bool = True  # read answers and questions aloud; finished actions stay silent
+    eyes_free: bool = False  # voice guidance: everything is spoken, for people who cannot see the screen
+    voice_name: str = "F1"  # F1-F5, M1-M5 or "windows"
+    voice_speed: float = 1.05
     screen_cache: bool = False  # True = keep the active window's text in RAM (never on disk)
     cache_blocked_apps: list[str] = field(default_factory=lambda: list(DEFAULT_BLOCKED_APPS))
     ptt_hotkey: str = "Ctrl+Shift+Space"

@@ -6,14 +6,37 @@
 
 <p align="center">
   <strong>Model-agnostic Windows desktop voice &amp; screen agent.</strong><br/>
-  Use your existing <strong>Claude Code</strong>, <strong>Google Antigravity</strong>, or <strong>ChatGPT/Codex</strong> CLI subscription — or bring any API key or local model.
+  Works with an API key, a local model, or the <strong>Claude Code</strong>, <strong>Google Antigravity</strong> or <strong>ChatGPT/Codex</strong> command-line app already set up on your PC.
+</p>
+
+<p align="center">
+  <img src="docs/images/formation.png" width="840" alt="SkyHover working on the request 'Export this invoice and email it to Dana'. A blue line shows the steps done so far, and purple lines show three helpers looking things up. It says step 2 of 5, about 4 minutes left, next to a red stop button." />
 </p>
 
 ---
 
+> [!WARNING]
+> **SkyHover controls your real mouse and keyboard, and AI models make mistakes.** Text on a web page, in an email or in a document can also try to trick the model into doing something you didn't ask for. Keep **Ask before risky steps** on, watch what it does, and don't use it for banking, passwords or anything you can't undo. Press **Esc twice** to stop it. It is provided as is, with no warranty.
+
+## What It Looks Like
+
+| Ask by typing or talking | It asks before risky steps |
+|---|---|
+| <img src="docs/images/ask.png" alt="A rounded glass bar with the request 'Export this invoice and email it to Dana', a microphone button and a blue 'Do this now' row." /> | <img src="docs/images/permission.png" alt="A card titled 'Allow this step?' for pressing Ctrl+Enter, which sends the email, with the buttons 'Don't allow' and 'Allow once'." /> |
+
+**While it works,** the island shows the step it is on, the time left and what each helper is doing:
+
+<img src="docs/images/working.png" width="840" alt="The island during a job: step 2 of 5, 'Write the email', 2 minutes 10 seconds so far, about 4 minutes left, three helper cards and a red stop button." />
+
+**Settings** are in plain words:
+
+<img src="docs/images/settings.png" width="720" alt="The Behaviour page in Settings: what SkyHover does, 'Ask before risky steps' switched on, how it reads the screen, which monitor it uses, and the keyboard shortcuts." />
+
+*The names and tasks in these pictures are made up.*
+
 ## Features
 
-- **Model-Agnostic Routing:** Switch effortlessly between subscription CLIs (no API key needed), direct cloud APIs, and local/offline models — plus add any custom `provider:model` model in **Settings > Models**.
+- **Model-Agnostic Routing:** Switch effortlessly between command-line apps you have already signed in to, direct cloud APIs, and local/offline models — plus add any custom `provider:model` model in **Settings > Models**.
 - **Lead + Helpers:** Pair a **main model** (e.g. Claude Opus) with a **helper model** (e.g. Claude Sonnet). The main model can send up to 4 helpers at once to look things up online while it keeps working, and quick tasks go straight to the helper model. The Formation view shows who is doing what.
 - **The Island:** A small glass capsule that opens to take a request, shows progress, and asks before risky steps. It is blanked out in the model's screenshots, the agent's own clicks pass through it, and you can record your screen with it open.
 - **UIA Fast Path + Vision Fallback:** Reads native Windows UI Automation controls (~120–175 ms) to act without sending screenshot tokens whenever possible, falling back to vision automatically for canvas apps.
@@ -49,9 +72,9 @@
 ## Quick Start
 
 ### Option A: Prebuilt `SkyHover.exe`
-1. Download `SkyHover.exe` from Releases and run it.
-   *(If Windows SmartScreen warns that the build is unsigned, click **More info → Run anyway**.)*
-2. Open **Settings** to verify your detected subscription CLI (`claude`, `agy`, or `codex`) or enter optional API keys / local server URLs.
+1. When one is available, download `SkyHover.exe` from this repository's [Releases](https://github.com/Masterboat420/SkyHover/releases) page only, and run it. If there is no release yet, use Option B.
+   *(The build is not signed, so Windows SmartScreen warns about it. Click **More info → Run anyway** only if you got the file from that page.)*
+2. Open **Settings** to verify your detected command-line app (`claude`, `agy`, or `codex`) or enter optional API keys / local server URLs.
 3. On first launch, the local Parakeet V3 speech model downloads automatically into `%USERPROFILE%\.freefall\models`.
 
 ### Option B: Run from Source (Windows, Python 3.12 / 3.13)
@@ -84,16 +107,30 @@ Outputs `dist\SkyHover.exe` with the embedded icon and local speech runtime.
 | `/memory` / `/clear-memory` | View or clear persistent memory |
 | `/stop` | Stop current task |
 
+## Your Accounts
+
+SkyHover is an independent project. It is not made, endorsed or supported by Anthropic, Google, OpenAI, Autodesk or anyone else named here, and their names belong to them.
+
+It never sees your password or sign-in token: signing in happens in each company's own app or website, and SkyHover then runs that app on your PC. Your use still falls under that company's terms and usage limits, and you are responsible for following them. **Check that your plan allows use through another program.** If you are not sure, use an API key or a local model. SkyHover does not offer a Claude account sign-in.
+
 ## Local Storage & Privacy
 
-All configuration, saved workflows, optional persistent memory, logs, and optional API keys stay strictly on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `skyhover.log`). API keys are never written inside the repository.
+SkyHover has no analytics or usage tracking. It connects to the AI service you picked, to Hugging Face to download the speech models, and to Google's installer if you choose to set up Antigravity. Your requests, and the screen text or screenshots needed to carry them out, go to the AI service you picked. Your voice is transcribed on your PC and the audio is not sent.
+
+All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
 
 Password fields detected via Windows UI Automation are listed to the model as `[PASSWORD FIELD]`. Screenshots are not redacted, so anything visible on screen can reach the model you picked.
 
 The screen cache is never written to disk. Its text is sent to the model you picked only when you make a request. It skips password managers, private browser windows and windows with a detected password field; add more apps to skip in **Settings > Memory and privacy**. Other private text on screen can be read, so turn it off when that matters.
 
-`skyhover.log` never contains your requests, the agent's replies or the text it types, only their length. Text typed into a detected password field is saved in workflows as `{{password}}`; pass it on replay: `run workflow login password=...`. Other typed text is kept in saved workflows, because replay needs it.
+`skyhover.log` leaves out your requests, the agent's replies and the text it types, and keeps only their length. It does record the steps taken, including the names of apps, buttons and web addresses, so look through it before showing it to anyone. Text typed into a detected password field is saved in workflows as `{{password}}`; pass it on replay: `run workflow login password=...`. Other typed text is kept in saved workflows, because replay needs it.
 
-## Credits
+## Security
+
+Please report security problems privately. See [SECURITY.md](SECURITY.md).
+
+## License and Credits
+
+SkyHover is released under the [MIT License](LICENSE). The software and speech models it uses have their own licences, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 Built on top of [Freefall](https://github.com/walidboulanouar/freefall) (MIT License) for command parsing, safety gating, and Windows input injection, inspired by [Hover](https://github.com/markkashef/hover).

@@ -2599,7 +2599,8 @@ class SkyHoverEngine:
                     break
                 txt = line.decode("utf-8", "replace").strip()
                 if txt:
-                    self._log("act", txt)
+                    # Another program's output: it can repeat the request or typed text.
+                    self._log("act", txt, private=f"background: {hidden(txt)}")
             rc = await client_proc.wait()
             return rc == 0
         finally:

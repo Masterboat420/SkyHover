@@ -528,3 +528,36 @@ def test_speech_runtime_check_runs(monkeypatch):
 
     monkeypatch.setattr(importlib.metadata, "distribution", _missing)
     assert speech.runtime_available() is False
+
+
+def test_background_mode_output_stays_out_of_the_log_file(tmp_path, monkeypatch):
+    """Freefall's own program prints what it does, which can repeat the request or typed text."""
+    run = _Run(tmp_path, mode="background", background_app="notepad")
+    exe = tmp_path / "freefall-windows.exe"
+    exe.write_bytes(b"")
+
+    class _Out:
+        lines = [b"type my secret diary\n", b""]
+
+        async def readline(self):
+            return self.lines.pop(0)
+
+    class _Proc:
+        returncode = 0
+        stdout = _Out()
+
+        async def wait(self):
+            return 0
+
+    async def started(*_args, **_kwargs):
+        return _Proc()
+
+    async def ready(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(engine_mod, "FREEFALL_WINDOWS_EXE", exe)
+    monkeypatch.setattr(engine_mod, "_wait_for_port", ready)
+    monkeypatch.setattr(engine_mod.asyncio, "create_subprocess_exec", started)
+    assert asyncio.run(run.engine._run_background_mode("write in my diary"))
+    assert ("act", "type my secret diary") in run.logs, "still shown on screen"
+    assert "secret diary" not in run.log_file.read_text(encoding="utf-8")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,8 @@ def build() -> int:
         f"{ICO};assets",
         "--add-data",
         f"{PNG};assets",
+        "--add-data",
+        f"{ROOT / 'src' / 'skyhover' / 'fusion'};skyhover/fusion",
         "--collect-all",
         "sounddevice",
         "--collect-all",
@@ -43,6 +46,8 @@ def build() -> int:
         "onnxruntime",
         "--collect-data",
         "onnx_asr",
+        "--collect-all",
+        "winrt",
         "--copy-metadata",
         "onnx-asr",
         "--copy-metadata",
@@ -58,6 +63,7 @@ def build() -> int:
 
     hidden_imports = [
         "skyhover.providers",
+        "skyhover.selftest",
         "skyhover.providers.antigravity",
         "skyhover.providers.claude_code",
         "freefall.providers.openai_compatible",
@@ -114,10 +120,21 @@ def build() -> int:
         return proc.returncode
 
     exe = ROOT / "dist" / "SkyHover.exe"
-    if exe.is_file():
-        size_mb = exe.stat().st_size / (1024 * 1024)
-        print(f"Built {exe} ({size_mb:.1f} MB)")
-    return 0
+    print(f"Built {exe} ({exe.stat().st_size / (1024 * 1024):.1f} MB)")
+    return self_test(exe)
+
+
+def self_test(exe: Path) -> int:
+    """Run every check inside the packaged app. A build that fails must not be shared."""
+    report = ROOT / "build" / "self-test.json"
+    report.unlink(missing_ok=True)
+    code = subprocess.run([str(exe), "--self-test", str(report)], timeout=300).returncode
+    if not report.is_file():
+        print(f"Self-test did not finish (exit code {code})", file=sys.stderr)
+        return code or 1
+    for name, check in json.loads(report.read_text(encoding="utf-8"))["checks"].items():
+        print(f"  {'ok  ' if check['ok'] else 'FAIL'} {name}: {check['detail']} ({check['seconds']} s)")
+    return code
 
 
 if __name__ == "__main__":

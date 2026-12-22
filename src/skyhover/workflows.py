@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from freefall.commands import quote
+
 from .config import DATA_DIR
 
 WORKFLOWS_PATH = DATA_DIR / "workflows.json"
@@ -16,7 +18,7 @@ _TRIGGER_RE = re.compile(
     r"^\s*(?:please\s+)?(?:run\s+workflow|replay\s+workflow|replay|run)\s+['\"]?(.+?)['\"]?\s*[.!]?\s*$",
     re.I,
 )
-_PARAM_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s]+|\"[^\"]*\"|'[^']*')")
+_PARAM_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s]+)")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
 
@@ -31,11 +33,19 @@ class Workflow:
     created_at: str = ""
 
 
+def missing_params(wf: Workflow, params: dict[str, str] | None = None) -> list[str]:
+    """Placeholders in `wf` that `params` does not fill, in order of appearance."""
+    given = {k.lower() for k in params or {}}
+    found = (m.group(1).lower() for cmd in wf.commands for m in _PLACEHOLDER_RE.finditer(cmd))
+    return [name for name in dict.fromkeys(found) if name not in given]
+
+
 def render_commands(wf: Workflow, params: dict[str, str] | None = None) -> list[str]:
     """Substitute {{key}} placeholders in a workflow's commands (case-insensitive)."""
     if not params:
         return list(wf.commands)
-    lookup = {k.lower(): v for k, v in params.items()}
+    # Values land inside quoted command text, so escape them the way the parser reads them.
+    lookup = {k.lower(): quote(v)[1:-1] for k, v in params.items()}
 
     def _sub(match: re.Match) -> str:
         key = match.group(1).lower()
@@ -152,18 +162,12 @@ class WorkflowStore:
 
     def match_voice_trigger_with_params(self, text: str) -> tuple[Workflow, dict[str, str]] | None:
         """Match workflow trigger with optional trailing key=value arguments."""
-        cleaned = " ".join(text.strip().split()).rstrip(".!")
-        if not cleaned:
+        # Split parameters off first: tidying the whole line would alter values such as "abc!".
+        base, params = _extract_params(text.strip())
+        base = " ".join(base.split()).rstrip(".!")
+        if not base:
             return None
-        base, params = _extract_params(cleaned)
-        exact = self.get_workflow(base)
-        if exact is not None:
-            return exact, params
-        m = _TRIGGER_RE.match(cleaned)
-        if m:
-            candidate_raw = m.group(1).strip()
-            cand_base, cand_params = _extract_params(candidate_raw)
-            wf = self.get_workflow(cand_base)
-            if wf is not None:
-                return wf, cand_params
-        return None
+        wf = self.get_workflow(base)
+        if wf is None and (m := _TRIGGER_RE.match(base)):
+            wf = self.get_workflow(m.group(1))
+        return (wf, params) if wf is not None else None

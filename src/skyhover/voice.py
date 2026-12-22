@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -174,7 +175,9 @@ class VoiceRecorder:
                 import importlib.util
                 import sys
 
-                from freefall.audio import local_speech
+                from .compat import local_speech as _load_local_speech
+
+                local_speech = _load_local_speech()
 
                 if not local_speech.python_supported():
                     if on_ready:
@@ -309,7 +312,9 @@ class VoiceRecorder:
         sr = sample_rate or self.sample_rate or SAMPLE_RATE
         if not pcm or len(pcm) < sr // 5:
             return ""
-        from freefall.audio import local_speech
+        from .compat import local_speech as _load_local_speech
+
+        local_speech = _load_local_speech()
 
         return local_speech._run(self.model_spec, pcm, sr)
 
@@ -326,6 +331,22 @@ def test_microphone(device_name: str = "", duration_s: float = 1.5) -> tuple[boo
     if diag := diagnose_recording(name or label, frames, peak):
         return False, diag
     return True, f"OK — '{name}' captured {frames} frames at {sr} Hz (peak {peak}/32767)."
+
+
+_UNFINISHED = frozenset(
+    "a an and are as at because but by could for from how if into is my of or please so than the then to um uh was "
+    "when where which while who with would your "
+    "et ou puis le la les un une des du de dans sur avec pour que qui à au aux mon ma mes ce cette si parce mais".split()
+)
+PAUSE_MS = 150  # a pause this long is enough to read what was said so far
+LIVE_EVERY_S = 0.35
+
+
+def sounds_finished(text: str) -> bool:
+    """Whether a sentence could end here. Decides how long to wait for more."""
+    clean = text.strip()
+    words = re.findall(r"[\w']+", clean.lower())
+    return bool(words) and words[-1] not in _UNFINISHED and not clean.endswith((",", "-", "…", "..."))
 
 
 class _VADState:
@@ -360,8 +381,23 @@ class _VADState:
         self._speech_len = 0
         self._silence_len = 0
         self.is_speaking = False
+        self.utterance_id = 0
+        self._usual_silence = self.silence_samples
+
+    def wait_for(self, silence_ms: float) -> None:
+        """How long a pause ends the current utterance. Back to normal for the next one."""
+        self.silence_samples = int(self.sample_rate * silence_ms / 1000.0)
+
+    def progress(self) -> tuple[int, int, float]:
+        """(utterance id, samples of speech so far, current pause in ms)."""
+        return self.utterance_id, self._speech_len, self._silence_len * 1000.0 / self.sample_rate
+
+    def so_far(self) -> bytes:
+        parts = list(self._utterance)
+        return np.concatenate(parts, axis=0).astype(np.int16).tobytes() if parts else b""
 
     def _reset_utterance(self) -> None:
+        self.silence_samples = self._usual_silence
         self.is_speaking = False
         self._pending.clear()
         self._pending_len = 0
@@ -407,6 +443,7 @@ class _VADState:
                 self._pending_len += arr.size
                 if self._pending_len >= self.trigger_samples:
                     self.is_speaking = True
+                    self.utterance_id += 1
                     self._utterance = list(self._pre_roll) + list(self._pending)
                     self._utterance_len = self._pre_roll_len + self._pending_len
                     self._speech_len = self._pending_len
@@ -445,6 +482,75 @@ class _VADState:
         return None, level, True
 
 
+class _LiveReader:
+    """Reads an utterance while it is being spoken. `step` runs on the transcription thread."""
+
+    NOISE_MS = 110  # a click or breath shorter than this is not the user going on
+
+    def __init__(
+        self,
+        vad: _VADState,
+        rate: int,
+        transcribe: Callable[[bytes], str],
+        *,
+        usual_ms: int,
+        on_begin=None,
+        on_partial=None,
+        on_pause=None,
+        on_resume=None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.vad, self.rate, self.transcribe, self.usual_ms = vad, rate, transcribe, usual_ms
+        self.on_begin, self.on_partial, self.on_pause, self.on_resume = on_begin, on_partial, on_pause, on_resume
+        self.enabled = on_partial is not None and on_pause is not None
+        self.clock = clock
+        self._utterance = 0
+        self._next = 0.0
+        self._paused: tuple[int, int, str] | None = None  # utterance, speech samples, text
+
+    def _went_on(self, utterance: int, spoken: int) -> bool:
+        assert self._paused is not None
+        return utterance != self._paused[0] or spoken - self._paused[1] > self.rate * self.NOISE_MS / 1000
+
+    def step(self) -> None:
+        vad = self.vad
+        if not vad.is_speaking:
+            return
+        utterance, spoken, pause = vad.progress()
+        if utterance != self._utterance:
+            self._utterance, self._paused = utterance, None
+            self._next = self.clock() + LIVE_EVERY_S
+            if self.on_begin:
+                self.on_begin()
+        if self._paused is not None:
+            if not self._went_on(utterance, spoken):
+                return
+            self._paused = None
+            vad.wait_for(self.usual_ms)
+            if self.on_resume:
+                self.on_resume()
+        if pause >= PAUSE_MS:
+            text = self.transcribe(vad.so_far())
+            after = vad.progress()
+            if not text or after[0] != utterance or after[1] - spoken > self.rate * self.NOISE_MS / 1000:
+                return  # they went on while it was read
+            self._paused = (utterance, spoken, text)
+            finished = sounds_finished(text)
+            vad.wait_for(max(400, self.usual_ms - 100) if finished else self.usual_ms + 600)
+            (self.on_pause if finished else self.on_partial)(text)
+        elif self.clock() >= self._next:
+            text = self.transcribe(vad.so_far())
+            self._next = self.clock() + LIVE_EVERY_S
+            if text and vad.progress()[0] == utterance:
+                self.on_partial(text)
+
+    def final(self, utterance: int, spoken: int) -> str | None:
+        """The text already read at the last pause, if nothing was said after it."""
+        if self._paused is None or self._went_on(utterance, spoken):
+            return None
+        return self._paused[2]
+
+
 class ContinuousVoiceListener:
     """Open-ended hands-free WASAPI mic listener with auto-VAD and background Parakeet V3 STT."""
 
@@ -461,9 +567,14 @@ class ContinuousVoiceListener:
         self.frames_received = 0
         self._last_level_ts = 0.0
         self._vad: _VADState | None = None
-        self._stt_queue: queue.Queue[tuple[bytes, int] | None] = queue.Queue()
+        self._stt_queue: queue.Queue[tuple[bytes, int, int, int] | None] = queue.Queue()
         self._stt_thread: threading.Thread | None = None
         self._watchdog_gen = 0
+
+    def _transcribe(self, pcm: bytes, rate: int) -> str:
+        from .compat import local_speech as _load_local_speech
+
+        return _load_local_speech()._run(self.model_spec, pcm, rate).strip()
 
     @property
     def is_running(self) -> bool:
@@ -481,7 +592,17 @@ class ContinuousVoiceListener:
         on_transcribing: Callable[[], None] | None = None,
         on_transcript: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_begin: Callable[[], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+        on_pause: Callable[[str], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
     ) -> str:
+        """Listen until stopped.
+
+        With the live callbacks, `on_partial` gets the words so far while the user speaks,
+        `on_pause` the likely whole sentence at a short pause, and `on_resume` means they
+        went on after that. `on_transcript` is always the final word.
+        """
         import sounddevice as sd
 
         with self._lock:
@@ -499,19 +620,37 @@ class ContinuousVoiceListener:
         vad = _VADState(sample_rate=sr, silence_ms=self.silence_ms)
         self._vad = vad
 
-        def _stt_worker() -> None:
-            from freefall.audio import local_speech
+        live = _LiveReader(
+            vad,
+            sr,
+            lambda pcm: self._transcribe(pcm, sr),
+            usual_ms=self.silence_ms,
+            on_begin=on_begin,
+            on_partial=on_partial,
+            on_pause=on_pause,
+            on_resume=on_resume,
+        )
 
+        def _stt_worker() -> None:
             while True:
-                item = self._stt_queue.get()
+                try:
+                    item = self._stt_queue.get(timeout=0.03 if live.enabled else None)
+                except queue.Empty:
+                    try:
+                        live.step()
+                    except Exception:
+                        pass  # the final transcript will report a real problem
+                    continue
                 if item is None:
                     break
-                pcm, item_sr = item
+                pcm, _rate, utterance, spoken = item
                 try:
-                    if on_transcribing is not None:
-                        on_transcribing()
-                    txt = local_speech._run(self.model_spec, pcm, item_sr).strip()
-                    if txt and on_transcript is not None:
+                    txt = live.final(utterance, spoken)
+                    if txt is None:
+                        if on_transcribing is not None:
+                            on_transcribing()
+                        txt = self._transcribe(pcm, sr)
+                    if on_transcript is not None:
                         on_transcript(txt)
                 except Exception as exc:
                     if on_error is not None:
@@ -532,9 +671,10 @@ class ContinuousVoiceListener:
                     chunk = np.clip(raw.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
                 else:
                     chunk = raw.astype(np.int16, copy=True)
+                before = vad.progress()
                 utterance, level, speaking = vad.feed(chunk)
                 if utterance is not None:
-                    self._stt_queue.put((utterance, sr))
+                    self._stt_queue.put((utterance, sr, before[0], before[1]))
                 if on_level is not None:
                     now = time.monotonic()
                     if now - self._last_level_ts >= 0.065:

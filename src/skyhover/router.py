@@ -120,7 +120,7 @@ async def run_background_subagent(
     """Run a read-only non-GUI research/Q&A sub-agent without touching mouse or keyboard."""
     vendor, model = (provider_spec.split(":", 1) + [""])[:2]
     vendor = vendor.strip().lower()
-    model = model.strip() or "gemini-4-hydrogen-low"
+    model = model.strip()
 
     if vendor in ("antigravity", "agy"):
         agy_bin = find_agy()
@@ -142,7 +142,7 @@ async def run_background_subagent(
                 "-p",
                 full_prompt,
                 "--model",
-                model,
+                model or "gemini-4-hydrogen-low",
                 "--output-format",
                 "json",
                 "--disable-slash-commands",
@@ -196,11 +196,17 @@ async def run_background_subagent(
             "-p",
             full_prompt,
             "--model",
-            model or "haiku",
+            model or "sonnet",
             "--output-format",
             "json",
+            # Only web tools exist for a helper, so the user's own hooks have nothing to guard and
+            # would add seconds to every start.
+            "--tools",
+            "WebSearch,WebFetch",
             "--allowedTools",
             "WebSearch,WebFetch",
+            "--settings",
+            '{"disableAllHooks": true}',
             "--no-session-persistence",
         ]
         tmp_dir = Path(tempfile.mkdtemp(prefix="skyhover_claude_bg_"))

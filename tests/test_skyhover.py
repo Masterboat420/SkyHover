@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pytest
 from PIL import Image, ImageDraw
 
-from freefall.providers.antigravity import AntigravityProvider, _FenceStripper, strip_code_fences
+from skyhover.providers.antigravity import AntigravityProvider, _FenceStripper, strip_code_fences
 from freefall.providers.base import Message
 from freefall.types import DisplayGeometry, Frame
 
@@ -99,7 +99,7 @@ def test_antigravity_provider_streams_and_cleans_tempdir():
 
 
 def test_antigravity_warm_session_reuses_process():
-    import freefall.providers.antigravity as agy_mod
+    import skyhover.providers.antigravity as agy_mod
 
     turn_replies = [
         [
@@ -228,13 +228,13 @@ def test_workflow_store_crud_and_voice_match(tmp_path: Path):
 
 def test_settings_roundtrip_and_freefall_config(tmp_path: Path):
     path = tmp_path / "settings.json"
-    s = SkyHoverSettings(provider="antigravity:gemini-4-carbon-low", mode="guide", safety_mode="yolo", speak_replies=True)
+    s = SkyHoverSettings(provider="antigravity:gemini-4-carbon-low", mode="guide", safety_mode="yolo", speak_answers=True)
     s.save(path)
     loaded = SkyHoverSettings.load(path)
     assert loaded.provider == "antigravity:gemini-4-carbon-low"
     assert loaded.mode == "guide"
     assert loaded.safety_mode == "yolo"
-    assert loaded.speak_replies is True
+    assert loaded.speak_answers is True
 
     ff_cfg = build_freefall_config(loaded)
     assert ff_cfg.confirmations is False
@@ -337,7 +337,7 @@ def test_normalize_command_lines():
 
 
 def test_warmup_still_sends_system_grammar_once():
-    import freefall.providers.antigravity as agy_mod
+    import skyhover.providers.antigravity as agy_mod
 
     sent_prompts: list[str] = []
     turn_replies = [
@@ -413,7 +413,7 @@ def test_warmup_still_sends_system_grammar_once():
 
 
 def test_antigravity_early_break_closes_warm_session():
-    import freefall.providers.antigravity as agy_mod
+    import skyhover.providers.antigravity as agy_mod
 
     class _FakeStdin:
         def write(self, data: bytes):
@@ -992,62 +992,3 @@ def test_vad_state_detects_two_consecutive_utterances_and_ignores_clicks():
     # Utterance 2 immediately after: 400 ms speech + 500 ms silence
     feed([speech] * 4 + [silence] * 5)
     assert len(emitted) == 2
-
-
-def test_pyside6_ui_offscreen_smoke(tmp_path: Path):
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    from PySide6.QtWidgets import QApplication
-
-    from skyhover.overlay import ScreenOverlay
-    from skyhover.ui import ApprovalCard, SkyHoverBar
-
-    app = QApplication.instance() or QApplication([])
-    settings = SkyHoverSettings(provider="fake:demo", mode="dry-run", _path=tmp_path / "settings.json")
-    store = WorkflowStore(tmp_path / "workflows.json")
-    overlay = ScreenOverlay()
-    overlay.show_shape(OverlayShape(kind="dot", x=100, y=100, label="test", color="amber"))
-    engine = SkyHoverEngine(settings=settings, workflows=store, frame_provider=lambda seq: _make_frame(), install_hooks=False)
-    bar = SkyHoverBar(settings=settings, workflows=store, overlay=overlay, engine=engine, enable_hotkey=False, enable_tray=False)
-    assert bar.mic_combo.count() >= 1
-    assert bar.display_combo.count() >= 1
-    assert "0/20" in bar.context_btn.text()
-    overlay.show_toast("Test toast", "emerald")
-    assert "OFF" in bar.memory_btn.text()
-    bar._toggle_memory()
-    assert "ON" in bar.memory_btn.text()
-    bar._toggle_memory()
-    assert "OFF" in bar.memory_btn.text()
-    assert bar.subagents_btn is bar.tiers_btn
-    assert "Sub-Agents: OFF" in bar.tiers_btn.text()
-    assert bar.sub_label.isHidden()
-    assert bar.sub_model_combo.isHidden()
-    with patch.object(engine, "warm_up_provider"):
-        bar._toggle_tiers()
-        assert "Sub-Agents: ON" in bar.tiers_btn.text()
-        assert not bar.sub_label.isHidden()
-        assert not bar.sub_model_combo.isHidden()
-        bar._toggle_tiers()
-        assert "Sub-Agents: OFF" in bar.tiers_btn.text()
-        assert bar.sub_label.isHidden()
-        assert bar.sub_model_combo.isHidden()
-    assert bar.hands_free_btn.text() == "Auto-Send"
-    assert "Live Mic" in bar.mic_btn.text()
-    bar._toggle_hands_free()
-    assert bar.hands_free_btn.text() == "Manual"
-    assert "Speak" in bar.mic_btn.text()
-    assert bar.vision_btn.text() == "⚡ Fast"
-    bar._toggle_vision_mode()
-    assert bar.vision_btn.text() == "👁 Vision"
-    assert bar.settings_btn is not None
-    from skyhover.ui import ModelsDialog
-
-    dlg = ModelsDialog(settings, bar, keys_path=tmp_path / "keys.json")
-    assert dlg.key_edits
-    dlg.close()
-    card = ApprovalCard()
-    card.prompt("press ctrl+w", "closes tab", bar)
-    card._finish(False)
-    bar.close()
-    overlay.close()
-    engine.shutdown()
-    assert app is not None

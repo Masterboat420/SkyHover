@@ -1,0 +1,997 @@
+"""The island: a small glass capsule that grows to take a request, show progress or ask."""
+
+from __future__ import annotations
+
+import collections
+import ctypes
+import math
+import sys
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Callable, Sequence
+
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .formation import Flight, FormationView
+from .pace import Pace
+from .theme import (
+    ACCENT,
+    ACCENT_TEXT,
+    GOOD,
+    HAIRLINE,
+    HELPER,
+    INK,
+    MEDIUM,
+    SEMI,
+    SOFT,
+    STOP,
+    WARN,
+    Label,
+    font,
+    icon,
+    pixmap,
+)
+
+CANVAS = QSize(840, 470)
+TOP = 26  # room for the shadow above the panel
+TICK_MS = 1100
+CONFIRM_S = 30
+CELL = 8  # the desktop behind the glass is kept at an eighth of its size
+
+STYLE = f"""
+QWidget {{ background: transparent; color: {INK}; }}
+QToolTip {{ background: #ffffff; color: {INK}; border: 1px solid #c9d3dd; padding: 6px; }}
+QLineEdit {{ border: none; padding: 0; selection-background-color: {ACCENT}; selection-color: white; }}
+QToolButton {{ border: none; border-radius: 10px; padding: 5px; }}
+QToolButton:hover {{ background: rgba(14, 42, 72, 20); }}
+QToolButton:focus {{ background: rgba(10, 122, 255, 36); }}
+QPushButton {{ border: none; border-radius: 11px; padding: 9px 18px; background: rgba(14, 42, 72, 24); }}
+QPushButton:hover {{ background: rgba(14, 42, 72, 40); }}
+QPushButton:focus {{ background: rgba(14, 42, 72, 48); }}
+QPushButton#go {{ background: {ACCENT}; color: white; }}
+QPushButton#go:hover, QPushButton#go:focus {{ background: #0067e0; }}
+QPushButton#link {{ background: transparent; color: {SOFT}; padding: 4px 8px; border-radius: 8px; }}
+QPushButton#link:hover, QPushButton#link:focus {{ background: rgba(14, 42, 72, 20); color: {INK}; }}
+QFrame#line {{ background: {HAIRLINE}; border: none; }}
+QFrame#card {{ background: rgba(255, 255, 255, 150); border: 1px solid rgba(14, 42, 72, 22); border-radius: 12px; }}
+"""
+
+
+@dataclass
+class Suggestion:
+    title: str
+    detail: str = ""
+    icon: str = "go"
+    tile: str = ACCENT
+    run: Callable[[], None] = lambda: None
+
+
+def _line() -> QFrame:
+    line = QFrame()
+    line.setObjectName("line")
+    line.setFixedHeight(1)
+    return line
+
+
+def _tool(name: str, tip: str, size: int = 20, color: str = SOFT) -> QToolButton:
+    b = QToolButton()
+    b.setIcon(icon(name, size, color))
+    b.setIconSize(QSize(size, size))
+    b.setToolTip(tip)
+    b.setAccessibleName(tip)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    return b
+
+
+def _button(text: str, name: str = "", px: float = 14.5) -> QPushButton:
+    b = QPushButton(text)
+    b.setObjectName(name)
+    b.setFont(font(px, MEDIUM))
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.setAutoDefault(False)
+    return b
+
+
+def _picture(name: str, size: int, color: str = INK) -> QLabel:
+    label = QLabel()
+    label.setPixmap(pixmap(name, size, color))
+    label.setFixedSize(size, size)
+    return label
+
+
+class Ring(QWidget):
+    """The logo inside an arc that turns while work is going on."""
+
+    def __init__(self, size: int = 46) -> None:
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._angle = 0.0
+        self.holding = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._turn)
+
+    def _turn(self) -> None:
+        if not self.holding:
+            self._angle = (self._angle + 7.5) % 360
+            self.update()
+
+    def showEvent(self, event) -> None:
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(self.rect()).adjusted(3, 3, -3, -3)
+        p.setPen(QPen(QColor(14, 42, 72, 30), 3.6))
+        p.drawEllipse(box)
+        p.setPen(QPen(QColor(ACCENT), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(box, int(-self._angle * 16), 110 * 16)
+        s = round(self.width() * 0.44)
+        p.drawPixmap(QPointF((self.width() - s) / 2, (self.height() - s) / 2 - 1), pixmap("logo", s))
+
+
+class Wave(QWidget):
+    """The last moments of microphone level."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(62, 26)
+        self.levels: collections.deque[float] = collections.deque([0.0] * 11, maxlen=11)
+
+    def push(self, level: float) -> None:
+        self.levels.append(max(0.0, min(1.0, level)))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(ACCENT))
+        for i, level in enumerate(self.levels):
+            h = 4 + 20 * math.sqrt(level)
+            p.drawRoundedRect(QRectF(1 + i * 5.6, 13 - h / 2, 3.4, h), 1.7, 1.7)
+
+
+class StopButton(QToolButton):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(44, 44)
+        self.setToolTip("Stop (Esc twice)")
+        self.setAccessibleName("Stop")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(255, 69, 58, 110), 3) if self.hasFocus() else Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#e0362c" if self.underMouse() else STOP))
+        p.drawEllipse(QRectF(2, 2, 40, 40))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawRoundedRect(QRectF(15.5, 15.5, 13, 13), 3, 3)
+
+
+class SuggestionRow(QWidget):
+    clicked = Signal()
+    hovered = Signal()
+
+    def __init__(self, s: Suggestion) -> None:
+        super().__init__()
+        self.suggestion = s
+        self.setFixedHeight(46)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(f"{s.title}. {s.detail}")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 0, 14, 0)
+        row.setSpacing(13)
+        self._tile = QLabel()
+        self._tile.setFixedSize(30, 30)
+        self._tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._tile.setPixmap(pixmap(s.icon, 17, "#ffffff"))
+        self._title = Label(s.title, 16, display=True)
+        self._detail = QLabel(s.detail)
+        self._detail.setFont(font(13.5))
+        row.addWidget(self._tile)
+        row.addWidget(self._title, 1)
+        row.addWidget(self._detail)
+        self.set_selected(False)
+
+    def set_selected(self, on: bool) -> None:
+        self._on = on
+        self._title.set_color("#ffffff" if on else INK)
+        self._detail.setStyleSheet(f"color: {'#e4f0ff' if on else SOFT};")
+        tile = "rgba(255,255,255,56)" if on else self.suggestion.tile
+        self._tile.setStyleSheet(f"background: {tile}; border-radius: 8px;")
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if self._on:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(ACCENT))
+            p.drawRoundedRect(self.rect(), 12, 12)
+
+    def enterEvent(self, event) -> None:
+        self.hovered.emit()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+
+
+class HelperCard(QFrame):
+    def __init__(self, helper) -> None:
+        super().__init__()
+        self.setObjectName("card")
+        self.setFixedHeight(54)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(12, 7, 10, 7)
+        col.setSpacing(1)
+        top = QHBoxLayout()
+        name = Label(helper.model, 13, HELPER if helper.ok else STOP, SEMI)
+        top.addWidget(name, 1)
+        if helper.end is not None:
+            top.addWidget(_picture("check" if helper.ok else "close", 14, GOOD if helper.ok else STOP))
+        col.addLayout(top)
+        col.addWidget(Label(helper.task, 13, INK))
+        self.setToolTip(f"{helper.task}\n\n{helper.text[:500]}" if helper.text else helper.task)
+
+
+class Input(QLineEdit):
+    move = Signal(int)
+    dismissed = Signal()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up):
+            self.move.emit(1 if event.key() == Qt.Key.Key_Down else -1)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.dismissed.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class Island(QWidget):
+    """View only. The controller sets facts (running, listening...), and the island picks its shape."""
+
+    ask_requested = Signal()
+    text_changed = Signal(str)
+    dismissed = Signal()
+    mic_clicked = Signal()
+    stop_clicked = Signal()
+    settings_clicked = Signal()
+    memory_clicked = Signal()
+    decided = Signal(bool)
+    moved = Signal(int, int)
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowTitle("SkyHover")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFixedSize(CANVAS)
+        self.setStyleSheet(STYLE)
+
+        self.flight = Flight()
+        self.state = "rest"
+        self.asking = self.listening = self.running = self.confirming = False
+        self.result: tuple[bool, str] | None = None
+        self.expanded = False
+        self.pace = Pace()
+        self.plan = None
+        self._last_step = ""
+        self._press: tuple[QPoint, QPoint] | None = None
+        self._dragged = False
+        self._backdrop: tuple[QRect, QPixmap] | None = None
+        self._can_blur = self._protected = False
+        self._behind: tuple[tuple[int, int], object] | None = None  # where it was seen from, and the desktop there, tiny
+        self.on_area: Callable[[tuple[int, int, int, int] | None], None] | None = None
+        self._grabber = None
+
+        self._clip = QWidget(self)
+        self.pages: dict[str, QWidget] = {
+            "rest": self._build_rest(),
+            "ask": self._build_ask(),
+            "listen": self._build_listen(),
+            "work": self._build_work(),
+            "confirm": self._build_confirm(),
+            "result": self._build_result(),
+            "tick": self._build_tick(),
+        }
+        for page in self.pages.values():
+            page.setParent(self._clip)
+            page.hide()
+
+        self._panel = QRectF()
+        self._anim = QPropertyAnimation(self, b"panel", self)
+        self._anim.setDuration(self._animation_ms())
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._blur_timer = QTimer(self)
+        self._blur_timer.timeout.connect(self._refresh_backdrop)
+        self._pace_timer = QTimer(self)
+        self._pace_timer.setInterval(1000)
+        self._pace_timer.timeout.connect(self._show_pace)
+        self._result_timer = QTimer(self)
+        self._result_timer.setSingleShot(True)
+        self._result_timer.timeout.connect(self.clear_result)
+        self._confirm_timer = QTimer(self)
+        self._confirm_timer.setInterval(100)
+        self._confirm_timer.timeout.connect(self._confirm_tick)
+        self.set_status(asks=True, practice=False, models="")
+        self.sync(animate=False)
+
+    # Pages ---------------------------------------------------------------------
+
+    def _build_rest(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(13, 0, 6, 0)
+        row.setSpacing(9)
+        row.addWidget(_picture("logo", 19))
+        self.rest_label = Label("Ask SkyHover", 14.5, INK, MEDIUM, True)
+        row.addWidget(self.rest_label, 1)
+        self.rest_note = QLabel()
+        self.rest_note.setFont(font(13, MEDIUM))
+        row.addWidget(self.rest_note)
+        self.rest_mic = _tool("mic", "Speak (Ctrl+Shift+Space)", 18)
+        self.rest_mic.clicked.connect(self.mic_clicked)
+        row.addWidget(self.rest_mic)
+        return page
+
+    def _build_ask(self) -> QWidget:
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        top = QHBoxLayout()
+        top.setContentsMargins(20, 14, 14, 14)
+        top.setSpacing(14)
+        top.addWidget(_picture("logo", 28))
+        self.input = Input()
+        self.input.setFont(font(23, display=True))
+        self.input.setPlaceholderText("What should I do?")
+        self.input.setAccessibleName("Your request")
+        self.input.textChanged.connect(self.text_changed)
+        self.input.returnPressed.connect(self.run_selected)
+        self.input.move.connect(self._move_selection)
+        self.input.dismissed.connect(self.dismissed)
+        top.addWidget(self.input, 1)
+        mic = _tool("mic", "Speak (Ctrl+Shift+Space)", 23)
+        mic.clicked.connect(self.mic_clicked)
+        top.addWidget(mic)
+        col.addLayout(top)
+        col.addWidget(_line())
+        self._rows_box = QVBoxLayout()
+        self._rows_box.setContentsMargins(9, 9, 9, 9)
+        self._rows_box.setSpacing(2)
+        col.addLayout(self._rows_box)
+        col.addStretch()
+        col.addWidget(_line())
+        foot = QHBoxLayout()
+        foot.setContentsMargins(13, 5, 9, 6)
+        self.models_btn = _button("", "link", 13)
+        self.asks_btn = _button("", "link", 13)
+        more = _button("Settings", "link", 13)
+        for b in (self.models_btn, self.asks_btn, more):
+            b.clicked.connect(self.settings_clicked)
+        foot.addWidget(self.models_btn)
+        foot.addWidget(self.asks_btn)
+        self.memory_btn = _button("", "link", 13)
+        self.memory_btn.setToolTip("Remember past tasks and the job in hand, even after closing SkyHover. Click to switch.")
+        self.memory_btn.clicked.connect(self.memory_clicked)
+        foot.addWidget(self.memory_btn)
+        foot.addStretch()
+        foot.addWidget(more)
+        col.addLayout(foot)
+        self.rows: list[SuggestionRow] = []
+        self.selected = 0
+        return page
+
+    def _build_listen(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(20, 0, 9, 0)
+        row.setSpacing(14)
+        self.wave = Wave()
+        row.addWidget(self.wave)
+        self.listen_label = Label("Listening", 15.5, INK, MEDIUM, True)
+        self.listen_label.keep_end = True  # the newest words matter
+        row.addWidget(self.listen_label, 1)
+        done = _tool("close", "Turn the microphone off", 18)
+        done.clicked.connect(self.mic_clicked)
+        row.addWidget(done)
+        return page
+
+    def _build_work(self) -> QWidget:
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        top = QHBoxLayout()
+        top.setContentsMargins(17, 14, 16, 14)
+        top.setSpacing(14)
+        self.ring = Ring()
+        top.addWidget(self.ring)
+        words = QVBoxLayout()
+        words.setSpacing(1)
+        self.work_title = Label("", 17.5, INK, SEMI, True)
+        self.work_step = Label("", 14.5, SOFT)
+        words.addWidget(self.work_title)
+        words.addWidget(self.work_step)
+        top.addLayout(words, 1)
+        self.time_label = QLabel()
+        self.time_label.setFont(font(13.5, MEDIUM))
+        self.time_label.setStyleSheet(f"color: {SOFT};")
+        self.time_label.setToolTip("Time so far, and an estimate from how long the finished steps took")
+        top.addWidget(self.time_label)
+        self.expand_btn = _tool("down", "Show the flight path", 22)
+        self.expand_btn.clicked.connect(self.toggle_formation)
+        top.addWidget(self.expand_btn)
+        self.stop_btn = StopButton()
+        self.stop_btn.clicked.connect(self.stop_clicked)
+        top.addWidget(self.stop_btn)
+        col.addLayout(top)
+        self.cards = QWidget()
+        self.cards_box = QHBoxLayout(self.cards)
+        self.cards_box.setContentsMargins(16, 0, 16, 16)
+        self.cards_box.setSpacing(9)
+        col.addWidget(self.cards)
+        self.formation_line = _line()
+        col.addWidget(self.formation_line)
+        self.formation = FormationView(self.flight)
+        col.addWidget(self.formation, 1)
+        return page
+
+    def _build_confirm(self) -> QWidget:
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(22, 18, 22, 20)
+        col.setSpacing(5)
+        self.confirm_head = QLabel()
+        self.confirm_head.setFont(font(18, SEMI, display=True))
+        col.addWidget(self.confirm_head)
+        self.confirm_text = QLabel()
+        self.confirm_text.setFont(font(15))
+        self.confirm_text.setWordWrap(True)
+        self.confirm_text.setTextFormat(Qt.TextFormat.PlainText)
+        self.confirm_text.setAlignment(Qt.AlignmentFlag.AlignTop)
+        col.addWidget(self.confirm_text, 1)
+        self.confirm_reason = Label("", 13.5, SOFT)
+        col.addWidget(self.confirm_reason)
+        col.addSpacing(9)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.deny_btn = _button("Don't allow")
+        self.allow_btn = _button("Allow once", "go")
+        for b, answer in ((self.deny_btn, False), (self.allow_btn, True)):
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.clicked.connect(lambda _c=False, a=answer: self.decide(a))
+            row.addWidget(b)
+        col.addLayout(row)
+        return page
+
+    def _build_result(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(18, 14, 12, 14)
+        row.setSpacing(13)
+        self.result_icon = QLabel()
+        self.result_icon.setFixedSize(26, 26)
+        row.addWidget(self.result_icon, 0, Qt.AlignmentFlag.AlignTop)
+        self.result_text = QLabel()
+        self.result_text.setFont(font(15.5))
+        self.result_text.setWordWrap(True)
+        self.result_text.setTextFormat(Qt.TextFormat.PlainText)
+        row.addWidget(self.result_text, 1)
+        close = _tool("close", "Close", 18)
+        close.clicked.connect(self.clear_result)
+        row.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
+        return page
+
+    def _build_tick(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(13, 0, 15, 0)
+        row.setSpacing(8)
+        self.tick_icon = _picture("check", 18, GOOD)
+        row.addWidget(self.tick_icon)
+        self.tick_label = Label("Done", 14.5, INK, MEDIUM, True)
+        row.addWidget(self.tick_label, 1)
+        return page
+
+    # Facts from the controller ---------------------------------------------------
+
+    def set_status(self, *, asks: bool, practice: bool, models: str, memory: bool = False) -> None:
+        """`asks`: risky steps are confirmed. `practice`: nothing is really clicked."""
+        note, color = ("Practice", ACCENT_TEXT) if practice else ("", INK) if asks else ("Won't ask", WARN)
+        self.rest_note.setText(note)
+        self.rest_note.setStyleSheet(f"color: {color};")
+        self.rest_note.setVisible(bool(note))
+        self.models_btn.setText(models)
+        self.memory_btn.setText("Memory on" if memory else "Memory off")
+        self.memory_btn.setStyleSheet(f"color: {ACCENT_TEXT};" if memory else "")
+        self.asks_btn.setText(
+            "Practice only" if practice else "Asks before risky steps" if asks else "Won't ask first"
+        )
+        self.asks_btn.setStyleSheet("" if asks or practice else f"color: {WARN};")
+        if self.state == "rest":
+            self.sync()
+
+    def set_suggestions(self, items: Sequence[Suggestion]) -> None:
+        for row in self.rows:
+            self._rows_box.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        self.rows = []
+        for i, item in enumerate(items[:5]):
+            row = SuggestionRow(item)
+            row.clicked.connect(lambda i=i: self._run_row(i))
+            row.hovered.connect(lambda i=i: self._select(i))
+            self._rows_box.addWidget(row)
+            self.rows.append(row)
+        self._select(0)
+        if self.state == "ask":
+            self.sync()
+
+    def set_asking(self, on: bool) -> None:
+        self.asking = on
+        if on:
+            self.result = None
+        self.sync()
+        if on and self.state == "ask":
+            self.activateWindow()
+            self.input.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.input.selectAll()
+
+    def set_listening(self, on: bool, text: str = "") -> None:
+        self.listening = on
+        if on and text:
+            self.listen_label.setText(text)
+        self.sync()
+
+    def start_work(self, title: str, *, usual: float = 0.0) -> None:
+        self.pace.start(usual)
+        self._pace_timer.start()
+        self.flight.reset()
+        self.asking, self.result, self.running, self.expanded = False, None, True, False
+        self.work_title.setText(title)
+        self.plan, self._last_step = None, ""
+        self.time_label.setText("")
+        self.set_step("Thinking", record=False)
+        self._work_changed(instant=True)
+
+    def _show_pace(self) -> None:
+        # Quick tasks end before a clock would be of any use
+        had = bool(self.time_label.text())
+        self.time_label.setText(self.pace.text() if self.pace.elapsed() >= 8 or self.pace.total else "")
+        if had != bool(self.time_label.text()):
+            self.sync()  # make room for it
+        self.update()
+
+    def set_plan(self, progress: tuple[int, int, str] | None) -> None:
+        """The plan's current step: (position, steps in all, text)."""
+        self.plan = progress
+        self.set_step(self._last_step, record=False)
+        self._show_pace()
+
+    def set_step(self, text: str, *, record: bool = True, warn: bool = False) -> None:
+        self._last_step = text
+        self.work_step.set_color(WARN if warn else SOFT)
+        if self.plan is None or warn:
+            self.work_step.setText(text)
+        else:
+            at, total, doing = self.plan
+            self.work_step.setText(f"{at} of {total}: {doing}" + (f"  ·  {text}" if text else ""))
+        if record:
+            self.flight.step(text)
+            self._work_changed()
+
+    def send_helper(self, id: int, model: str, task: str) -> None:
+        self.flight.send(id, model, task)
+        self._work_changed()
+
+    def finish_helper(self, id: int, ok: bool, text: str) -> None:
+        self.flight.finish(id, ok, text)
+        self._work_changed()
+
+    def end_work(self, ok: bool, text: str) -> None:
+        self.running = False
+        self._pace_timer.stop()
+        self.formation.active = False
+        self.show_result(ok, text)
+
+    def show_result(self, ok: bool, text: str) -> None:
+        """An answer or a problem gets a card. Nothing to say, or only "Stopped.", is a brief tick."""
+        self.result = (ok, text)
+        if self._brief():
+            self.tick_label.setText(text.rstrip(".") or "Done")
+            self.tick_icon.setPixmap(pixmap("check" if ok else "close", 18, GOOD if ok else SOFT))
+            self._result_timer.start(TICK_MS)
+            self.sync()
+            return
+        self.result_icon.setPixmap(pixmap("check" if ok else "alert", 24, GOOD if ok else WARN, 2.3))
+        self.result_text.setText(text if len(text) <= 420 else text[:417].rstrip() + "…")
+        self.result_text.setToolTip(text if len(text) > 420 else "")
+        self._result_timer.start(min(14000, 3500 + 55 * len(text)))  # time to read it
+        self.sync()
+
+    def _brief(self) -> bool:
+        return self.result is not None and self.result[1] in ("", "Stopped.")
+
+    def clear_result(self) -> None:
+        if self.result is not None and not self._brief() and self._panel.contains(QPointF(self.mapFromGlobal(self.cursor().pos()))) and (
+            self.sender() is self._result_timer
+        ):
+            self._result_timer.start(2000)  # still being read
+            return
+        self.result = None
+        self.sync()
+
+    def ask_permission(
+        self, text: str, reason: str, *, title: str = "Allow this step?", yes: str = "Allow once", no: str = "Don't allow"
+    ) -> None:
+        self.confirm_head.setText(title)
+        self.allow_btn.setText(yes)
+        self.deny_btn.setText(no)
+        hidden = len(text) - 240
+        self.confirm_text.setText(text if hidden <= 0 else f"{text[:240]}… ({hidden} more characters, point here to read them)")
+        self.confirm_text.setToolTip(text if hidden > 0 else "")
+        self.confirm_reason.setText(reason[:1].upper() + reason[1:])
+        self.confirming = True
+        self._confirm_left = CONFIRM_S * 10
+        self._confirm_timer.start()
+        self.ring.holding = self.formation.holding = True
+        self.pace.hold(True)
+        self.sync()
+
+    def decide(self, allowed: bool) -> None:
+        """Answer once. Also called when a stop makes the question moot."""
+        if not self.confirming:
+            return
+        self.confirming = False
+        self._confirm_timer.stop()
+        self.ring.holding = self.formation.holding = False
+        self.pace.hold(False)
+        self.sync()
+        self.decided.emit(allowed)
+
+    def _confirm_tick(self) -> None:
+        self._confirm_left -= 1
+        self.update()
+        if self._confirm_left <= 0:
+            self.decide(False)
+
+    def toggle_formation(self) -> None:
+        self.expanded = not self.expanded
+        self.expand_btn.setIcon(icon("up" if self.expanded else "down", 22, SOFT))
+        self.expand_btn.setToolTip("Hide the flight path" if self.expanded else "Show the flight path")
+        self._work_changed()
+
+    def _work_changed(self, *, instant: bool = False) -> None:
+        while item := self.cards_box.takeAt(0):
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        shown = self.flight.running()[:4]
+        done = [h for h in self.flight.helpers if h.end is not None]
+        shown = sorted((done[-(4 - len(shown)) :] if len(shown) < 4 else []) + shown, key=lambda h: h.id)[-3:]
+        for helper in shown:
+            self.cards_box.addWidget(HelperCard(helper), 1)
+        self.cards.setVisible(bool(shown) and not self.expanded)
+        self.formation_line.setVisible(self.expanded)
+        self.formation.setVisible(self.expanded)
+        self.formation.active = self.running
+        self.formation.refresh(instant=instant)
+        self.sync()
+
+    # Rows ----------------------------------------------------------------------
+
+    def _select(self, index: int) -> None:
+        self.selected = index
+        for i, row in enumerate(self.rows):
+            row.set_selected(i == index)
+
+    def _move_selection(self, by: int) -> None:
+        if self.rows:
+            self._select((self.selected + by) % len(self.rows))
+
+    def _run_row(self, index: int) -> None:
+        if 0 <= index < len(self.rows):
+            self.rows[index].suggestion.run()
+
+    def run_selected(self) -> None:
+        self._run_row(self.selected)
+
+    # Shape ---------------------------------------------------------------------
+
+    def _pick_state(self) -> str:
+        if self.confirming:
+            return "confirm"
+        if self.running:
+            return "work"
+        if self.asking:
+            return "ask"
+        if self.result is not None:
+            return "tick" if self._brief() else "result"
+        return "listen" if self.listening else "rest"
+
+    def _size_for(self, state: str) -> tuple[float, float, float]:
+        """(width, height, corner radius) of the panel."""
+        if state == "rest":
+            note = self.rest_note.sizeHint().width() + 9 if not self.rest_note.isHidden() else 0
+            return 98 + self.rest_label.natural_width() + note, 38, 19
+        if state == "tick":
+            return 62 + self.tick_label.natural_width(), 38, 19
+        if state == "ask":
+            return 680, 60 + 1 + len(self.rows) * 48 + (16 if self.rows else 0) + 1 + 41, 22
+        if state == "listen":
+            return max(380, min(640, 150 + self.listen_label.natural_width())), 52, 26
+        if state == "work":
+            if self.expanded:
+                return 780, 74 + 1 + 240, 24
+            return 770 if self.time_label.text() else 620, 74 + (70 if self.cards_box.count() else 0), 24
+        if state == "confirm":
+            lines = self.confirm_text.heightForWidth(420 - 44)
+            return 420, 164 + max(20, min(lines, 240)), 24
+        lines = self.result_text.heightForWidth(520 - 118)
+        return 520, 32 + max(30, min(lines, 340)), 22
+
+    def target(self) -> QRectF:
+        w, h, _r = self._size_for(self.state)
+        return QRectF((self.width() - w) / 2, TOP, w, h)
+
+    def sync(self, *, animate: bool = True) -> None:
+        """Move to the state the facts call for."""
+        before = self.state
+        self.state = self._pick_state()
+        for name, page in self.pages.items():
+            page.setVisible(name == self.state)
+        goal = self.target()
+        page = self.pages[self.state]
+        page.setFixedSize(goal.size().toSize())
+        if before != self.state or self._backdrop is None:
+            self._refresh_backdrop()
+        self._blur_timer.start(1500 if self.state == "rest" else 450)
+        if not animate or not self.isVisible() or self._anim.duration() == 0:
+            self._anim.stop()
+            self.panel = goal
+        elif goal != (self._anim.endValue() if self._anim.state() == QPropertyAnimation.State.Running else self._panel):
+            self._anim.stop()
+            self._anim.setStartValue(self._panel)
+            self._anim.setEndValue(goal)
+            self._anim.start()
+
+    @staticmethod
+    def _animation_ms() -> int:
+        """0 when the user turned animations off in Windows."""
+        on = ctypes.c_int(1)
+        if sys.platform == "win32":
+            ctypes.WinDLL("user32").SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)
+        return 240 if on.value else 0
+
+    def _get_panel(self) -> QRectF:
+        return self._panel
+
+    def _set_panel(self, rect: QRectF) -> None:
+        self._panel = rect
+        self._clip.setGeometry(rect.toAlignedRect())
+        page = self.pages[self.state]
+        page.move(round((rect.width() - page.width()) / 2), 0)
+        self._tell_area()
+        self.update()
+
+    panel = Property(QRectF, _get_panel, _set_panel)
+
+    # Glass ---------------------------------------------------------------------
+
+    def protect(self, on: bool) -> None:
+        """Keep the island out of every recording. Some recorders then refuse to work, so it is off by default."""
+        real = sys.platform == "win32" and QGuiApplication.platformName() == "windows"
+        hidden = real and bool(ctypes.WinDLL("user32").SetWindowDisplayAffinity(wintypes.HWND(int(self.winId())), 0x11 if on else 0))
+        self._protected = on and hidden
+        self._can_blur = real
+        self._behind = None
+        self._refresh_backdrop()
+
+    def _refresh_backdrop(self) -> None:
+        """Look at what is behind the glass.
+
+        The island is in the picture too. Where it covers the desktop, what was seen there before
+        is kept, which is invisible under this much blur.
+        """
+        if not self._can_blur:
+            return
+        rect = wintypes.RECT()
+        ctypes.WinDLL("user32").GetWindowRect(wintypes.HWND(int(self.winId())), ctypes.byref(rect))
+        place = (rect.left, rect.top)
+        try:
+            import mss
+            from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+
+            if self._grabber is None:
+                self._grabber = mss.mss()
+            shot = self._grabber.grab(
+                {"left": rect.left, "top": rect.top, "width": rect.right - rect.left, "height": rect.bottom - rect.top}
+            )
+            small = (self.width() // CELL, self.height() // CELL)
+            seen = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").resize(small, Image.Resampling.BOX)
+            if self.isVisible() and not self._protected and not self._panel.isEmpty():
+                p, edge = self._panel, 14  # with its shadow
+                box = [(p.left() - edge) / CELL, (p.top() - edge) / CELL, (p.right() + edge) / CELL, (p.bottom() + edge) / CELL]
+                own = Image.new("L", small, 0)
+                ImageDraw.Draw(own).rectangle([int(box[0]), int(box[1]), int(box[2]) + 1, int(box[3]) + 1], fill=255)
+                if self._behind is not None and self._behind[0] == place:
+                    seen.paste(self._behind[1], (0, 0), own)
+                else:  # moved: borrow from right next to it
+                    row = min(small[1] - 1, int(box[3]) + 2)
+                    seen.paste(seen.crop((0, row, small[0], row + 1)).resize(small), (0, 0), own)
+            self._behind = (place, seen)
+            glass = ImageEnhance.Color(seen.filter(ImageFilter.GaussianBlur(3))).enhance(1.6)
+        except Exception:
+            self._can_blur = False
+            return
+        q = QImage(glass.tobytes(), glass.width, glass.height, glass.width * 3, QImage.Format.Format_RGB888)
+        self._backdrop = (self.rect(), QPixmap.fromImage(q))
+        self.update()
+
+    def _tell_area(self) -> None:
+        """Let the engine know what part of the desktop the island covers."""
+        if self.on_area is None:
+            return
+        if not self.isVisible():
+            self.on_area(None)
+            return
+        ratio, p = self.devicePixelRatioF(), self._panel
+        left, top = self.x() * ratio, self.y() * ratio
+        if sys.platform == "win32" and QGuiApplication.platformName() == "windows":
+            rect = wintypes.RECT()
+            ctypes.WinDLL("user32").GetWindowRect(wintypes.HWND(int(self.winId())), ctypes.byref(rect))
+            left, top = rect.left, rect.top
+        self.on_area(
+            (int(left + p.left() * ratio) - 2, int(top + p.top() * ratio) - 2, int(left + p.right() * ratio) + 3, int(top + p.bottom() * ratio) + 6)
+        )
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._tell_area()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._tell_area()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._tell_area()
+
+    def _radius(self) -> float:
+        want = self._size_for(self.state)[2]
+        return min(want, self._panel.height() / 2)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect, r = self._panel, self._radius()
+        small = self.state == "rest"
+        p.setPen(Qt.PenStyle.NoPen)
+        spread = 10 if small else 24
+        for i in range(spread, 0, -1):  # fades to nothing at the outer edge
+            near = 1 - i / spread
+            p.setBrush(QColor(10, 30, 54, 1 + round((5 if small else 3.2) * near * near)))
+            p.drawRoundedRect(rect.adjusted(-i, -i * 0.5, i, i + (2 if small else 5)), r + i, r + i)
+        path = QPainterPath()
+        path.addRoundedRect(rect, r, r)
+        p.save()
+        p.setClipPath(path)
+        p.fillPath(path, QColor("#eef4fa"))
+        if self._backdrop is not None:
+            p.drawPixmap(self._backdrop[0], self._backdrop[1])
+        tint = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        tint.setColorAt(0, QColor(252, 253, 255, 236))
+        tint.setColorAt(1, QColor(245, 249, 253, 226))
+        p.fillPath(path, tint)
+        if self.confirming:
+            left = self._confirm_left / (CONFIRM_S * 10)
+            p.fillRect(QRectF(rect.x(), rect.bottom() - 4, rect.width() * left, 4), QColor(10, 122, 255, 150))
+        elif self.state == "work" and (share := self.pace.share()) is not None:
+            p.fillRect(QRectF(rect.x(), rect.bottom() - 4, rect.width(), 4), QColor(14, 42, 72, 22))
+            p.fillRect(QRectF(rect.x(), rect.bottom() - 4, rect.width() * share, 4), QColor(ACCENT))
+        p.restore()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(14, 42, 72, 60), 1))
+        p.drawRoundedRect(rect.adjusted(-0.5, -0.5, 0.5, 0.5), r + 0.5, r + 0.5)
+        p.setPen(QPen(QColor(255, 255, 255, 210), 1))
+        p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), r - 0.5, r - 0.5)
+
+    # Moving, clicking and focus --------------------------------------------------
+
+    def place(self, pos: Sequence[int] = ()) -> None:
+        """Put the panel's top centre at `pos`, or at the top centre of the main screen."""
+        screen = None
+        if len(pos) == 2:
+            screen = QGuiApplication.screenAt(QPoint(int(pos[0]), int(pos[1])))
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+            pos = ()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        x, y = (int(pos[0]), int(pos[1])) if pos else (area.center().x(), area.top() + 8)
+        half = 200
+        x = max(area.left() + half, min(x, area.right() - half))
+        y = max(area.top() + 2, min(y, area.bottom() - 60))
+        self.move(x - self.width() // 2, y - TOP)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._panel.contains(event.position()):
+            self._press = (event.globalPosition().toPoint(), self.pos())
+            self._dragged = False
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._press is None:
+            return
+        by = event.globalPosition().toPoint() - self._press[0]
+        if self._dragged or by.manhattanLength() > 6:
+            self._dragged = True
+            self.move(self._press[1] + by)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._press is None:
+            return
+        self._press = None
+        if self._dragged:
+            centre = self.pos() + QPoint(self.width() // 2, TOP)
+            self.place((centre.x(), centre.y()))
+            centre = self.pos() + QPoint(self.width() // 2, TOP)
+            self._refresh_backdrop()
+            self.moved.emit(centre.x(), centre.y())
+        elif self.state in ("rest", "tick", "result", "listen"):  # always ready for the next request
+            self.ask_requested.emit()
+        elif self.state == "work":
+            self.toggle_formation()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            if self.confirming:
+                self.decide(False)
+            elif self.result is not None:
+                self.clear_result()
+            return
+        super().keyPressEvent(event)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow() and self.state == "ask":
+            self.dismissed.emit()

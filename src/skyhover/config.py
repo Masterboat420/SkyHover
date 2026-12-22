@@ -12,6 +12,8 @@ from typing import Any
 
 from freefall.config import Config as FreefallConfig
 
+from .screen_cache import DEFAULT_BLOCKED_APPS
+
 
 def resource_path(*parts: str) -> Path:
     """Resolve bundled data/binary paths both from source and inside PyInstaller."""
@@ -72,8 +74,9 @@ DEFAULT_MODEL_PRESETS: list[tuple[str, str]] = [
     ("Antigravity · Orchestrator (Neon)", "antigravity:gemini-pro-orchestrator-neon"),
     ("Antigravity · Orchestrator (Carbon)", "antigravity:gemini-pro-orchestrator"),
     ("ChatGPT / Codex CLI · Default", "chatgpt:"),
-    ("Anthropic API · Claude Sonnet 4.6", "anthropic:claude-sonnet-4-6"),
-    ("Anthropic API · Claude Haiku 4.5", "anthropic:claude-haiku-4-5"),
+    ("Anthropic API · Claude Sonnet 5.6", "anthropic:claude-sonnet-5-6"),
+    ("Anthropic API · Claude Opus 5.6", "anthropic:claude-opus-5-6"),
+    ("Anthropic API · Claude Haiku 5.5", "anthropic:claude-haiku-5-5"),
     ("OpenAI API · GPT-4.1", "openai:gpt-4.1"),
     ("Gemini API · Gemini 2.5 Flash", "gemini:gemini-2.5-flash"),
     ("OpenRouter · Claude Sonnet 4", "openrouter:anthropic/claude-sonnet-4"),
@@ -88,27 +91,36 @@ VALID_VISION_MODES = ("auto", "always")
 
 @dataclass
 class SkyHoverSettings:
-    provider: str = "antigravity:gemini-4-hydrogen-low"
+    setup_done: bool = False  # the first-start screen was completed
+    provider: str = "claude-code:sonnet"
     mode: str = "dry-run"
     safety_mode: str = "safety"
     background_app: str = ""
     vision_mode: str = "auto"  # auto (UIA fast path + vision fallback) | always
     mic_device: str = ""  # "" = auto Windows WASAPI default
     hands_free_voice: bool = True  # True = open-ended auto-VAD continuous mic
-    vad_silence_ms: int = 1100  # pause length that ends an utterance in hands-free mode
+    vad_silence_ms: int = 700  # pause length that ends an utterance in hands-free mode
     persistent_memory: bool = False  # False = turn-based memory; True = ~/.skyhover/memory.json
     subagents_enabled: bool = False  # True = Main orchestrator + Sub-Agent routing
-    subagent_provider: str = "antigravity:gemini-helium-low"
+    subagent_provider: str = "claude-code:sonnet"
     # Backwards-compatible legacy fields (migrated to subagent_provider on load if needed)
     tier_fast_provider: str = "antigravity:gemini-helium-low"
     tier_heavy_provider: str = "antigravity:gemini-4-neon-low"
     tier_bg_provider: str = "antigravity:gemini-4-hydrogen-low"
+    work_ahead: bool = True  # prepare requests while the user is still speaking
+    hard_model: str = "claude-code:opus"  # takes over demanding jobs; "" = always the main model
+    step_pace: dict[str, float] = field(default_factory=dict)  # seconds per plan step, by model, for estimates
+    max_helpers: int = 3  # helpers the main model may run at once
+    hide_from_recordings: bool = False  # Windows then treats SkyHover as protected, which stops NVIDIA recording
+    island_pos: list[int] = field(default_factory=list)  # [centre x, top y]; empty = top centre
     display_mode: str = "active"  # "active" | "1" | "2" | ...
     adaptive_wait: bool = True  # stop wait early once screen settles
     show_toast: bool = True  # sleek non-intrusive pill toast on active monitor
-    speak_replies: bool = False
+    speak_answers: bool = True  # read answers to questions aloud; finished actions stay silent
+    screen_cache: bool = False  # True = keep the active window's text in RAM (never on disk)
+    cache_blocked_apps: list[str] = field(default_factory=lambda: list(DEFAULT_BLOCKED_APPS))
     ptt_hotkey: str = "Ctrl+Shift+Space"
-    max_turns: int = 8
+    max_turns: int = 40  # looks at the screen per request; Stop and Esc×2 always work
     local_qwen_url: str = "http://127.0.0.1:8080/v1"
     ollama_url: str = "http://localhost:11434/v1"
     model_presets: list[list[str]] = field(
@@ -132,8 +144,14 @@ class SkyHoverSettings:
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
         cfg = cls(**filtered)
         cfg._path = path
+        if "setup_done" not in raw:
+            cfg.setup_done = True  # from before that screen existed
         if "subagent_provider" not in raw and raw.get("tier_fast_provider"):
             cfg.subagent_provider = str(raw["tier_fast_provider"])
+        if cfg.max_turns == 8:  # the old default, too short for real jobs and never offered in the UI
+            cfg.max_turns = 40
+        if cfg.vad_silence_ms == 1100:  # the old default, saved to disk but never offered in the UI
+            cfg.vad_silence_ms = 700
         if cfg.mode not in VALID_MODES:
             cfg.mode = "dry-run"
         if cfg.safety_mode not in VALID_SAFETY_MODES:
@@ -163,6 +181,16 @@ class SkyHoverSettings:
         tmp = target.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(target)
+
+
+def short_model(spec: str) -> str:
+    """A model's everyday name: "claude-code:sonnet" is "Sonnet"."""
+    vendor, _, model = spec.partition(":")
+    name = (model or vendor).split("/")[-1].lower()
+    for known in ("orchestrator", "opus", "sonnet", "haiku", "fable", "hydrogen", "helium", "carbon", "neon"):
+        if known in name:
+            return known.capitalize()
+    return "Codex" if vendor in ("chatgpt", "codex") and not model else (model or vendor)[:24]
 
 
 def load_api_keys(path: Path = KEYS_PATH) -> dict[str, str]:

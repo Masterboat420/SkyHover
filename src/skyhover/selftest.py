@@ -1,0 +1,222 @@
+"""Checks that every part works from inside the packaged app: `SkyHover.exe --self-test report.json`.
+
+Uses a throwaway profile, shows no window, records nothing and sends no input.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+from typing import Callable
+
+
+def _files() -> str:
+    from .config import LOGO_ICO_PATH, LOGO_PNG_PATH
+
+    assert LOGO_ICO_PATH.is_file() and LOGO_PNG_PATH.is_file()
+    return "icons found"
+
+
+def _interface() -> str:
+    from PySide6.QtWidgets import QApplication
+
+    from .config import SkyHoverSettings
+    from .engine import SkyHoverEngine
+    from .memory import MemoryStore
+    from .overlay import ScreenOverlay
+    from .ui import SkyHoverUI
+    from .workflows import WorkflowStore
+
+    app = QApplication.instance() or QApplication([])
+    home = Path(tempfile.mkdtemp(prefix="skyhover_test_"))
+    settings = SkyHoverSettings(provider="fake:demo", mode="dry-run", setup_done=True, _path=home / "s.json")
+    store = WorkflowStore(home / "w.json")
+    engine = SkyHoverEngine(
+        settings=settings, workflows=store, memory=MemoryStore(home / "m.json"), install_hooks=False, log_path=home / "log"
+    )
+    ui = SkyHoverUI(
+        settings=settings, workflows=store, overlay=ScreenOverlay(), engine=engine,
+        enable_hotkey=False, enable_tray=False, keys_path=home / "k.json",
+    )  # fmt: skip
+    ui.show()
+    ui.submit("scroll down")
+    deadline = time.monotonic() + 8
+    while ui.island.result is None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    result = ui.island.result
+    engine.shutdown()
+    ui.close()
+    assert result == (True, ""), f"practice task ended with {result}"
+    return "island, settings and a practice task"
+
+
+def _screen() -> str:
+    from .engine import capture_display_frame
+
+    frame = capture_display_frame()
+    assert frame.jpeg.startswith(b"\xff\xd8")
+    return f"{frame.width}x{frame.height} image"
+
+
+def _controls() -> str:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .screen_cache import WindowsReader
+
+    reader = WindowsReader()
+    reader.prepare()
+    with ThreadPoolExecutor(1, initializer=reader.init_thread) as pool:
+        pool.submit(reader.has_password_field, 0).result(20)
+    assert reader._uia is not None, "Windows UI Automation did not start"
+    return "UI Automation started"
+
+
+def _text() -> str:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    from .screen_cache import WindowsReader
+
+    image = Image.new("RGB", (500, 120), "white")
+    ImageDraw.Draw(image).text((20, 40), "Export document", font=ImageFont.truetype("segoeui.ttf", 28), fill="black")
+    reader = WindowsReader()
+    reader.prepare()
+    with ThreadPoolExecutor(1, initializer=reader.init_thread) as pool:
+        lines = pool.submit(reader.read_lines, image).result(20)
+    assert lines and lines[0][0] == "Export document", lines
+    return "read a test image"
+
+
+def _speech() -> str:
+    from .compat import local_speech
+
+    speech = local_speech()
+    assert speech.python_supported() and speech.runtime_available(), "speech packages are missing"
+    import onnx_asr  # noqa: F401
+    import onnxruntime  # noqa: F401
+
+    if not speech.installed("parakeet:v3"):
+        return "ready; the speech model downloads on first start"
+    speech._run("parakeet:v3", b"\0\0" * 16000, 16000)
+    return "speech model loaded"
+
+
+def _microphone() -> str:
+    from .voice import list_input_devices
+
+    return f"{len(list_input_devices())} microphones listed"
+
+
+def _voice_out() -> str:
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    win32com.client.Dispatch("SAPI.SpVoice")
+    return "Windows voice found"
+
+
+def _input() -> str:
+    import win32clipboard  # noqa: F401
+    from freefall.act.windows import WindowsBackend
+
+    from .compat import patch_input_hooks
+
+    WindowsBackend()
+    patch_input_hooks()
+    return "mouse, keyboard and clipboard access"
+
+
+def _apps() -> str:
+    from .apps import installed
+
+    found = installed.load()
+    assert found, "the Start menu's app list is empty"
+    return f"{len(found)} installed apps can be opened by name"
+
+
+def _fusion() -> str:
+    from . import fusion
+
+    files = fusion._source_files()
+    for name in ("SkyHover.py", "checker.py"):
+        compile(files[name], name, "exec")
+    assert fusion.problem("import os") and not fusion.problem("print(1)")
+    return "connected" if fusion.connected() else "add-in ready" if fusion.available() else "Fusion not found"
+
+
+def _models() -> str:
+    from .config import SkyHoverSettings
+    from .providers import resolve_provider
+
+    settings = SkyHoverSettings()
+    for var in ("ANTHROPIC", "OPENAI", "GEMINI", "OPENROUTER", "DEEPSEEK"):
+        os.environ.setdefault(f"{var}_API_KEY", "self-test")
+    specs = [spec for _label, spec in settings.model_presets] + ["deepseek:test"]
+    for spec in specs:
+        resolve_provider(spec, settings)
+    return f"{len(specs)} models can be selected"
+
+
+def _programs() -> str:
+    from .providers import detect_installed_clis
+
+    found = {name: path for name, path in detect_installed_clis().items() if path}
+
+    async def _version(path: str) -> int:
+        proc = await asyncio.create_subprocess_exec(
+            path, "--version", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )  # fmt: skip
+        await asyncio.wait_for(proc.communicate(), 30)
+        return proc.returncode or 0
+
+    async def _all() -> list[int]:
+        return await asyncio.gather(*(_version(p) for p in found.values()))
+
+    codes = asyncio.run(_all())
+    assert not any(codes), dict(zip(found, codes))
+    return "started " + ", ".join(found) if found else "none installed"
+
+
+CHECKS: tuple[tuple[str, Callable[[], str]], ...] = (
+    ("files", _files),
+    ("interface", _interface),
+    ("screenshots", _screen),
+    ("reading controls", _controls),
+    ("reading text", _text),
+    ("speech recognition", _speech),
+    ("microphones", _microphone),
+    ("spoken answers", _voice_out),
+    ("controlling the PC", _input),
+    ("installed apps", _apps),
+    ("Fusion scripts", _fusion),
+    ("models", _models),
+    ("Claude and other apps", _programs),
+)
+
+
+def run(report: Path) -> int:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    results: dict[str, dict] = {}
+    for name, check in CHECKS:
+        t0 = time.perf_counter()
+        try:
+            results[name] = {"ok": True, "detail": check()}
+        except Exception as exc:
+            results[name] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()}
+        results[name]["seconds"] = round(time.perf_counter() - t0, 2)
+    ok = all(r["ok"] for r in results.values())
+    report.write_text(
+        json.dumps({"ok": ok, "packaged": bool(getattr(sys, "frozen", False)), "checks": results}, indent=2), encoding="utf-8"
+    )
+    return 0 if ok else 1

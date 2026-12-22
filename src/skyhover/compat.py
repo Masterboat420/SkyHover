@@ -1,0 +1,103 @@
+"""Runtime fixes for the pinned Freefall release (v0.3.0).
+
+SkyHover must behave the same with the published Freefall as with a patched
+local checkout, so the fixes it relies on live here. Each function is
+idempotent and leaves a Freefall that already has the fix unchanged.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.metadata
+import importlib.util
+import sys
+
+LLKHF_INJECTED = 0x10
+LLMHF_INJECTED = 0x01
+
+_DEAD_PARAKEET_REVISION = "36f28a2de19134f6ff12d6fe9da639041b92ae7f"
+
+
+def patch_input_hooks() -> None:
+    """Treat software-injected input as ours, so the agent never 'takes over' from itself."""
+    if sys.platform != "win32":
+        return
+    from freefall.act import interrupt_win
+
+    if getattr(interrupt_win, "_skyhover_patched", False):
+        return
+    base_key_event = interrupt_win.key_event
+    base_mouse_event = interrupt_win.mouse_event
+
+    def key_event(wparam, info):
+        parsed = base_key_event(wparam, info)
+        if parsed is None:
+            return None
+        kind, keycode, tagged = parsed
+        return kind, keycode, tagged or bool(int(info.flags) & LLKHF_INJECTED)
+
+    def mouse_event(wparam, info):
+        parsed = base_mouse_event(wparam, info)
+        if parsed is None:
+            return None
+        kind, tagged = parsed
+        return kind, tagged or bool(int(info.flags) & LLMHF_INJECTED)
+
+    interrupt_win.key_event = key_event
+    interrupt_win.mouse_event = mouse_event
+    interrupt_win._skyhover_patched = True
+
+
+def _speech_runtime_available() -> bool:
+    """Whether the speech packages are completely installed.
+
+    Replaces Freefall's check, which fails in PyInstaller bundles (no INSTALLER files) and
+    raises in some patched checkouts.
+    """
+    if getattr(sys, "frozen", False):
+        return all(importlib.util.find_spec(m) is not None for m in ("onnx_asr", "onnxruntime", "numpy"))
+    try:
+        # Written last by pip and uv, so an interrupted install does not count.
+        return all(importlib.metadata.distribution(d).read_text("INSTALLER") for d in ("onnx-asr", "onnxruntime", "numpy"))
+    except importlib.metadata.PackageNotFoundError:
+        return False
+
+
+def local_speech():
+    """Return `freefall.audio.local_speech` with a downloadable Parakeet V3 model.
+
+    The revision pinned by Freefall v0.3.0 was removed from Hugging Face (404),
+    so a first-time download could never succeed.
+    """
+    from freefall.audio import local_speech as mod
+
+    model = mod.MODELS.get("parakeet:v3")
+    if model is not None and model.revision == _DEAD_PARAKEET_REVISION:
+        mod.MODELS["parakeet:v3"] = dataclasses.replace(
+            model,
+            revision="2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
+            files={
+                "config.json": (
+                    "config.json",
+                    221,
+                    "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c",
+                ),
+                "vocab.txt": (
+                    "vocab.txt",
+                    93939,
+                    "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+                ),
+                "decoder_joint-model.int8.onnx": (
+                    "decoder_joint-model.int8.onnx",
+                    23543873,
+                    "d72f8bc415771d70a03ce0bc5cb4d585ea1affb38d6c8177b44552915e5863b6",
+                ),
+                "encoder-model.int8.onnx": (
+                    "encoder-model.int8.onnx",
+                    636386400,
+                    "e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642",
+                ),
+            },
+        )
+    mod.runtime_available = _speech_runtime_available
+    return mod

@@ -25,12 +25,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
 from freefall.commands import PIXELS
 from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
+from ._drain import DrainMixin
 from .antigravity import _FenceStripper, _has_uia_elements, strip_code_fences
 
 DEFAULT_MODEL = "sonnet"
@@ -89,7 +91,9 @@ def _build_content_blocks(
             )
         else:
             sections.append(
-                "FAST PATH: Use the 'Clickable UI elements' coordinates listed below and emit Freefall commands immediately."
+                "FAST PATH: Use the coordinates listed below and emit Freefall commands immediately. "
+                "If the target is not listed, or the task needs icons, images or layout, reply with only: look "
+                "(you will then get a screenshot), or inspect X Y W H for an enlarged part of it."
             )
 
     for m in messages:
@@ -117,7 +121,7 @@ def _build_content_blocks(
     return blocks, attach_image
 
 
-class _WarmClaudeSession:
+class _WarmClaudeSession(DrainMixin):
     """Persistent `claude -p --input-format stream-json --output-format stream-json` process."""
 
     def __init__(self, claude_bin: str, model: str, timeout_s: float = 120.0) -> None:
@@ -140,6 +144,7 @@ class _WarmClaudeSession:
         )
 
     async def ensure_started(self) -> None:
+        await self.settle()
         loop = asyncio.get_running_loop()
         if self.is_alive(loop):
             return
@@ -159,6 +164,9 @@ class _WarmClaudeSession:
             "--tools",
             "",
             "--no-session-persistence",
+            # The user's own hooks can add seconds to every start, and with no tools there is nothing to guard.
+            "--settings",
+            '{"disableAllHooks": true}',
         ]
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.proc = await asyncio.create_subprocess_exec(
@@ -174,6 +182,7 @@ class _WarmClaudeSession:
         self.grammar_sent = False
 
     async def close(self) -> None:
+        await self.cancel_drain()
         proc = self.proc
         self.proc = None
         self.turns = 0
@@ -263,6 +272,11 @@ class ClaudeCodeProvider:
         self.timing = StreamTiming()
         self.coordinate_space = PIXELS
         self.used_vision = False
+        self.last_sign = 0.0  # when the model last sent anything, thinking included
+        self.asked = False  # the prompt has reached the model
+        self.unwanted = False  # set before cancelling: the user moved on, so drop this reply
+        self.forgot = False  # the session was restarted, and with it the conversation
+        self.keep_warm = False  # set before closing a stream early to keep its session
 
     async def warm_up(self) -> None:
         """Pre-start the persistent Claude Code process and prime its prompt cache."""
@@ -336,6 +350,8 @@ class ClaudeCodeProvider:
         sess = get_warm_session(claude_bin, self.model, self._timeout_s)
         async with sess.lock:
             turn_completed = False
+            include_system = has_system_msg = sent = False
+            reply_complete = False
             try:
                 await sess.ensure_started()
                 assert sess.proc is not None and sess.proc.stdin is not None and sess.proc.stdout is not None
@@ -355,11 +371,13 @@ class ClaudeCodeProvider:
                     json.dumps({"type": "user", "message": {"role": "user", "content": blocks}}) + "\n"
                 )
                 sess.proc.stdin.write(payload.encode("utf-8"))
+                sent = self.asked = True
                 await sess.proc.stdin.drain()
 
                 stripper = _FenceStripper()
                 emitted_any = False
                 saw_partial = False
+                stop_reason: str | None = None
                 result_response = ""
                 result_error: str | None = None
 
@@ -368,6 +386,7 @@ class ClaudeCodeProvider:
                     if not raw_line:
                         await sess.close()
                         break
+                    self.last_sign = time.monotonic()
                     line = raw_line.decode("utf-8", "replace").strip()
                     if not line:
                         continue
@@ -378,6 +397,16 @@ class ClaudeCodeProvider:
                     ev_type = ev.get("type")
                     if ev_type == "stream_event":
                         inner_ev = ev.get("event") or {}
+                        if inner_ev.get("type") == "message_delta":
+                            stop_reason = (inner_ev.get("delta") or {}).get("stop_reason")
+                            usage = inner_ev.get("usage") or {}
+                            self.timing.input_tokens = usage.get("input_tokens", self.timing.input_tokens)
+                            self.timing.output_tokens = usage.get("output_tokens", self.timing.output_tokens)
+                        elif inner_ev.get("type") == "message_stop" and saw_partial and stop_reason == "end_turn":
+                            # The whole reply is here. The CLI now spends 1-2 s on a summary before its
+                            # result event; the session reads that in the background.
+                            reply_complete = True
+                            break
                         if inner_ev.get("type") == "content_block_delta":
                             delta = inner_ev.get("delta") or {}
                             if delta.get("type") == "text_delta":
@@ -436,4 +465,19 @@ class ClaudeCodeProvider:
                 raise ProviderError(f"claude-code CLI timed out after {self._timeout_s:.0f}s") from exc
             finally:
                 if not turn_completed:
-                    await sess.close()
+                    if (self.keep_warm or self.unwanted) and not sent and sess.proc is not None:
+                        pass  # stopped before asking: the session is untouched
+                    elif self.unwanted:
+                        # Finishing the reply and its summary takes 2 s or more; a new process is
+                        # ready in about half a second, while the user is still talking.
+                        if sess.proc is not None and sess.proc.returncode is None:
+                            sess.proc.kill()
+                        await sess.close()
+                        self.forgot = True
+                        await sess.ensure_started()
+                    elif (reply_complete or self.keep_warm) and sess.proc is not None and sess.proc.returncode is None:
+                        if include_system and has_system_msg:
+                            sess.grammar_sent = True
+                        sess.start_drain(lambda ev: ev.get("type") == "result")
+                    else:
+                        await sess.close()

@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
+import threading
+from pathlib import Path
+from typing import Callable
 
 from PySide6.QtWidgets import QApplication
 
 from .config import SkyHoverSettings, apply_api_keys_to_env
 from .engine import SkyHoverEngine
 from .overlay import ScreenOverlay
-from .ui import SkyHoverBar, make_tray_icon
+from .ui import SkyHoverUI, make_tray_icon
 from .voice import VoiceRecorder
 from .workflows import WorkflowStore
 
 ERROR_ALREADY_EXISTS = 183
 _MUTEX_HANDLE = None
+_INSTANCE = os.environ.get("SKYHOVER_INSTANCE", "")  # lets a test copy run beside the real one
 
 
 def _acquire_single_instance() -> bool:
@@ -24,7 +29,7 @@ def _acquire_single_instance() -> bool:
     if sys.platform != "win32":
         return True
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    handle = kernel32.CreateMutexW(None, False, "Local\\SkyHoverDesktopAgent")
+    handle = kernel32.CreateMutexW(None, False, f"Local\\SkyHoverDesktopAgent{_INSTANCE}")
     if not handle:
         return True
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
@@ -34,8 +39,53 @@ def _acquire_single_instance() -> bool:
     return True
 
 
+def _open_event() -> int:
+    """A named signal: opening SkyHover again tells the running copy to show itself."""
+    if sys.platform != "win32":
+        return 0
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    return int(kernel32.CreateEventW(None, False, False, f"Local\\SkyHoverShow{_INSTANCE}") or 0)
+
+
+def _watch_for_reopening(on_open: Callable[[], None]) -> None:
+    """Call `on_open` (from another thread) each time SkyHover is started again."""
+    handle = _open_event()
+    if not handle:
+        return
+    wait = ctypes.WinDLL("kernel32").WaitForSingleObject
+    wait.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+
+    def _loop() -> None:
+        while wait(handle, 0xFFFFFFFF) == 0:
+            try:
+                on_open()
+            except RuntimeError:  # the app is closing
+                return
+
+    threading.Thread(target=_loop, name="skyhover-reopen", daemon=True).start()
+
+
+def _show_running_copy() -> None:
+    if handle := _open_event():
+        if sys.platform == "win32":  # let the other copy come to the front
+            ctypes.WinDLL("user32").AllowSetForegroundWindow(-1)
+        ctypes.WinDLL("kernel32").SetEvent(ctypes.c_void_p(handle))
+
+
 def main() -> int:
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # The one-file launcher points Windows' DLL search at its own folder, and the programs we
+        # start (claude, agy) would inherit that.
+        ctypes.WinDLL("kernel32").SetDllDirectoryW(None)
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        from .selftest import run
+
+        return run(Path(sys.argv[2]))
+
     if not _acquire_single_instance():
+        _show_running_copy()
         return 0
 
     if sys.platform == "win32":
@@ -63,13 +113,18 @@ def main() -> int:
     engine = SkyHoverEngine(settings=settings, workflows=workflows)
     engine.start()
 
-    bar = SkyHoverBar(settings=settings, workflows=workflows, overlay=overlay, engine=engine, voice=voice)
-    bar.show()
+    ui = SkyHoverUI(settings=settings, workflows=workflows, overlay=overlay, engine=engine, voice=voice)
+    ui.show()
+    if not settings.setup_done:
+        ui.open_setup()
+    _watch_for_reopening(ui.reopened.emit)
+    ui.speech_ready = False
     voice.preload_async(
-        on_ready=lambda ok, msg: bar._sig_stt_status.emit(ok, msg),
-        on_progress=lambda msg: bar._sig_stt_progress.emit(msg),
+        on_ready=lambda ok, msg: ui._sig_stt_status.emit(ok, msg),
+        on_progress=lambda msg: ui._sig_stt_progress.emit(msg),
     )
-    engine.warm_up_provider()
+    if settings.setup_done:
+        engine.warm_up_provider()
 
     return app.exec()
 

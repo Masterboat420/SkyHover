@@ -16,11 +16,15 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
 from freefall.commands import PIXELS
 from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+
+from ..screen_cache import TEXT_MARKER
+from ._drain import DrainMixin
 
 DEFAULT_MODEL = "gemini-4-hydrogen-low"
 VENDOR = "antigravity"
@@ -62,7 +66,10 @@ def find_agy(env: dict[str, str] | None = None, home: Path | None = None) -> str
     found = shutil.which("agy", path=env.get("PATH"))
     if found:
         return found
+    local = env.get("LOCALAPPDATA", "").strip()
     for candidate in (
+        # Google's installer changes PATH, which a program that is already running does not see
+        (Path(local) if local else home / "AppData" / "Local") / "agy" / "bin" / "agy.exe",
         home / ".gemini" / "bin" / "agy.exe",
         home / ".gemini" / "bin" / "agy",
     ):
@@ -80,7 +87,8 @@ def strip_code_fences(text: str) -> str:
 
 def _has_uia_elements(messages: Sequence[Message]) -> bool:
     for m in messages:
-        if "Clickable UI elements (screenshot px):" in (m.content or ""):
+        content = m.content or ""
+        if "Clickable UI elements (screenshot px):" in content or TEXT_MARKER in content:
             return True
     return False
 
@@ -106,7 +114,7 @@ def _format_prompt(
     if image_path is not None and frame is not None:
         if has_uia and not force_vision:
             sections.append(
-                f"FAST PATH RULE: If the requested target is already in the 'Clickable UI elements' list below, "
+                f"FAST PATH RULE: If the requested target is already in the lists of UI elements or visible text below, "
                 "emit Freefall commands IMMEDIATELY WITHOUT calling view_file (one fast turn). "
                 f"ONLY call view_file (MediaResolution='medium') on `{image_path}` "
                 f"({frame.width}x{frame.height} px) if the target is NOT in the list or you need visual layout inspection."
@@ -155,7 +163,7 @@ class _FenceStripper:
         return ""
 
 
-class _WarmAgySession:
+class _WarmAgySession(DrainMixin):
     """Persistent `agy --input-format stream-json --output-format stream-json` process."""
 
     def __init__(self, agy_bin: str, model: str, timeout_s: float = 120.0) -> None:
@@ -181,6 +189,7 @@ class _WarmAgySession:
         )
 
     async def ensure_started(self) -> None:
+        await self.settle()
         loop = asyncio.get_running_loop()
         if self.is_alive(loop):
             return
@@ -229,6 +238,7 @@ class _WarmAgySession:
         return self.tmp_dir / f"screen_{self.seq}.jpg"
 
     async def close(self) -> None:
+        await self.cancel_drain()
         proc = self.proc
         self.proc = None
         self.turns = 0
@@ -318,6 +328,11 @@ class AntigravityProvider:
         self.timing = StreamTiming()
         self.coordinate_space = PIXELS
         self.used_vision = False
+        self.last_sign = 0.0  # when the model last sent anything, thinking included
+        self.asked = False  # the prompt has reached the model
+        self.unwanted = False  # set before cancelling: the user moved on, so drop this reply
+        self.forgot = False  # the session was restarted, and with it the conversation
+        self.keep_warm = False  # set before closing a stream early to keep its session
 
     async def warm_up(self) -> None:
         """Pre-start the persistent agy process and prime its prompt cache."""
@@ -402,6 +417,7 @@ class AntigravityProvider:
             image_path: Path | None = None
             frame: Frame | None = None
             turn_completed = False
+            include_system = has_system_msg = sent = False
             try:
                 await sess.ensure_started()
                 assert sess.proc is not None and sess.proc.stdin is not None and sess.proc.stdout is not None
@@ -422,6 +438,7 @@ class AntigravityProvider:
                 )
                 msg = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
                 sess.proc.stdin.write(msg.encode("utf-8"))
+                sent = self.asked = True
                 await sess.proc.stdin.drain()
 
                 stripper = _FenceStripper()
@@ -434,6 +451,7 @@ class AntigravityProvider:
                     if not raw_line:
                         await sess.close()
                         break
+                    self.last_sign = time.monotonic()
                     line = raw_line.decode("utf-8", "replace").strip()
                     if not line:
                         continue
@@ -493,7 +511,14 @@ class AntigravityProvider:
                 raise ProviderError(f"antigravity CLI timed out after {self._timeout_s:.0f}s") from exc
             finally:
                 if not turn_completed:
-                    await sess.close()
+                    if (self.keep_warm or self.unwanted) and not sent and sess.proc is not None:
+                        pass  # stopped before asking: the session is untouched
+                    elif (self.keep_warm or self.unwanted) and sess.proc is not None and sess.proc.returncode is None:
+                        if include_system and has_system_msg:
+                            sess.grammar_sent = True
+                        sess.start_drain(lambda ev: ev.get("event") == "result")
+                    else:
+                        await sess.close()
                 if image_path is not None:
                     try:
                         image_path.unlink(missing_ok=True)

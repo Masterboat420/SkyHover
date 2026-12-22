@@ -126,6 +126,8 @@ def main() -> int:
     )
     if settings.setup_done:
         engine.warm_up_provider()
+    ui.phone.start()
+    app.aboutToQuit.connect(ui.phone.close)
 
     return app.exec()
 

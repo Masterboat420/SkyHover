@@ -288,6 +288,9 @@ class Island(QWidget):
     dismissed = Signal()
     mic_clicked = Signal()
     stop_clicked = Signal()
+    resume_clicked = Signal()
+    undo_clicked = Signal()
+    lesson_over = Signal(bool)  # whether to keep it
     settings_clicked = Signal()
     memory_clicked = Signal()
     decided = Signal(bool)
@@ -311,6 +314,9 @@ class Island(QWidget):
         self.expanded = False
         self.pace = Pace()
         self.timed_out = False
+        self.paused = self.watching = False
+        self.phone = ""
+        self._note = ("", INK)
         self.plan = None
         self._last_step = ""
         self._press: tuple[QPoint, QPoint] | None = None
@@ -327,6 +333,7 @@ class Island(QWidget):
             "ask": self._build_ask(),
             "listen": self._build_listen(),
             "work": self._build_work(),
+            "teach": self._build_teach(),
             "confirm": self._build_confirm(),
             "result": self._build_result(),
             "tick": self._build_tick(),
@@ -452,6 +459,11 @@ class Island(QWidget):
         words.addWidget(self.work_title)
         words.addWidget(self.work_step)
         top.addLayout(words, 1)
+        self.phone_tag = QLabel()
+        self.phone_tag.setFont(font(13, MEDIUM))
+        self.phone_tag.setStyleSheet(f"color: {WARN};")
+        self.phone_tag.hide()
+        top.addWidget(self.phone_tag)
         self.time_label = QLabel()
         self.time_label.setFont(font(13.5, MEDIUM))
         self.time_label.setStyleSheet(f"color: {SOFT};")
@@ -460,6 +472,11 @@ class Island(QWidget):
         self.expand_btn = _tool("down", "Show the flight path", 22)
         self.expand_btn.clicked.connect(self.toggle_formation)
         top.addWidget(self.expand_btn)
+        self.resume_btn = _button("Carry on", "go", 14)
+        self.resume_btn.setToolTip("Let SkyHover go on from what is on screen now")
+        self.resume_btn.clicked.connect(self.resume_clicked)
+        self.resume_btn.hide()
+        top.addWidget(self.resume_btn)
         self.stop_btn = StopButton()
         self.stop_btn.clicked.connect(self.stop_clicked)
         top.addWidget(self.stop_btn)
@@ -474,6 +491,34 @@ class Island(QWidget):
         self.formation = FormationView(self.flight)
         col.addWidget(self.formation, 1)
         return page
+
+    def _build_teach(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(17, 0, 9, 0)
+        row.setSpacing(10)
+        row.addWidget(_picture("eye", 22, ACCENT_TEXT))
+        self.teach_label = Label("", 15, INK, MEDIUM, True)
+        row.addWidget(self.teach_label, 1)
+        self.teach_count = QLabel()
+        self.teach_count.setFont(font(13.5))
+        self.teach_count.setStyleSheet(f"color: {SOFT};")
+        row.addWidget(self.teach_count)
+        drop, keep = _button("Cancel", "", 14), _button("Done", "go", 14)
+        drop.clicked.connect(lambda: self.lesson_over.emit(False))
+        keep.clicked.connect(lambda: self.lesson_over.emit(True))
+        row.addWidget(drop)
+        row.addWidget(keep)
+        return page
+
+    def set_watching(self, on: bool, goal: str = "", steps: int = 0) -> None:
+        """The user shows how something is done, and SkyHover takes notes."""
+        self.watching = on
+        self.teach_label.setText(f"Watching: {goal}" if goal else "Watching what you do")
+        self.teach_count.setText(f"{steps} step{'s' if steps != 1 else ''}" if steps else "")
+        if on:
+            self.asking, self.result = False, None
+        self.sync()
 
     def _build_confirm(self) -> QWidget:
         page = QWidget()
@@ -530,16 +575,19 @@ class Island(QWidget):
         row.addWidget(self.tick_icon)
         self.tick_label = Label("Done", 14.5, INK, MEDIUM, True)
         row.addWidget(self.tick_label, 1)
+        self.undo_btn = _button("Undo", "link", 13.5)
+        self.undo_btn.setToolTip("Put the files back where they were")
+        self.undo_btn.clicked.connect(self.undo_clicked)
+        self.undo_btn.hide()
+        row.addWidget(self.undo_btn)
         return page
 
     # Facts from the controller ---------------------------------------------------
 
     def set_status(self, *, asks: bool, practice: bool, models: str, memory: bool = False) -> None:
         """`asks`: risky steps are confirmed. `practice`: nothing is really clicked."""
-        note, color = ("Practice", ACCENT_TEXT) if practice else ("", INK) if asks else ("Won't ask", WARN)
-        self.rest_note.setText(note)
-        self.rest_note.setStyleSheet(f"color: {color};")
-        self.rest_note.setVisible(bool(note))
+        self._note = ("Practice", ACCENT_TEXT) if practice else ("", INK) if asks else ("Won't ask", WARN)
+        self._show_note()
         self.models_btn.setText(models)
         self.memory_btn.setText("Memory on" if memory else "Memory off")
         self.memory_btn.setStyleSheet(f"color: {ACCENT_TEXT};" if memory else "")
@@ -549,6 +597,20 @@ class Island(QWidget):
         self.asks_btn.setStyleSheet("" if asks or practice else f"color: {WARN};")
         if self.state == "rest":
             self.sync()
+
+    def set_phone(self, text: str) -> None:
+        """A phone is watching or in control. That is always in sight at the PC."""
+        self.phone = text
+        self.phone_tag.setText(text)
+        self.phone_tag.setVisible(bool(text))
+        self._show_note()
+        self.sync()
+
+    def _show_note(self) -> None:
+        note, color = (self.phone, WARN) if self.phone else self._note
+        self.rest_note.setText(note)
+        self.rest_note.setStyleSheet(f"color: {color};")
+        self.rest_note.setVisible(bool(note))
 
     def set_suggestions(self, items: Sequence[Suggestion]) -> None:
         for row in self.rows:
@@ -587,6 +649,7 @@ class Island(QWidget):
         self._pace_timer.start()
         self.flight.reset()
         self.asking, self.result, self.running, self.expanded = False, None, True, False
+        self.set_paused(False)
         self.work_title.setText(title)
         self.plan, self._last_step = None, ""
         self.time_label.setText("")
@@ -600,6 +663,16 @@ class Island(QWidget):
         if had != bool(self.time_label.text()):
             self.sync()  # make room for it
         self.update()
+
+    def set_paused(self, on: bool, text: str = "") -> None:
+        """The user has the mouse and keyboard, and the job waits."""
+        changed, self.paused = on != self.paused, on
+        self.resume_btn.setVisible(on)
+        if not changed:
+            return
+        self.ring.holding = self.formation.holding = on
+        self.pace.hold(on)
+        self.set_step(text or "Looking again", record=False)
 
     def set_plan(self, progress: tuple[int, int, str] | None) -> None:
         """The plan's current step: (position, steps in all, text)."""
@@ -627,19 +700,21 @@ class Island(QWidget):
         self.flight.finish(id, ok, text)
         self._work_changed()
 
-    def end_work(self, ok: bool, text: str, *, question: bool = False) -> None:
+    def end_work(self, ok: bool, text: str, *, question: bool = False, checked: bool = False, undo: bool = False) -> None:
+        self.set_paused(False)
         self.running = False
         self._pace_timer.stop()
         self.formation.active = False
-        self.show_result(ok, text, question=question)
+        self.show_result(ok, text, question=question, checked=checked, undo=undo)
 
-    def show_result(self, ok: bool, text: str, *, question: bool = False) -> None:
+    def show_result(self, ok: bool, text: str, *, question: bool = False, checked: bool = False, undo: bool = False) -> None:
         """An answer or a problem gets a card. Nothing to say, or only "Stopped.", is a brief tick."""
         self.result = (ok, text)
         if self._brief():
-            self.tick_label.setText(text.rstrip(".") or "Done")
+            self.tick_label.setText(text.rstrip(".") or ("Done, checked" if checked else "Done"))
             self.tick_icon.setPixmap(pixmap("check" if ok else "close", 18, GOOD if ok else SOFT))
-            self._result_timer.start(TICK_MS)
+            self.undo_btn.setVisible(undo)
+            self._result_timer.start(8000 if undo else TICK_MS)
             self.sync()
             return
         self.result_icon.setPixmap(pixmap("check" if ok else "alert", 24, GOOD if ok else WARN, 2.3))
@@ -689,8 +764,9 @@ class Island(QWidget):
             return
         self.confirming = False
         self._confirm_timer.stop()
-        self.ring.holding = self.formation.holding = False
-        self.pace.hold(False)
+        if not self.paused:
+            self.ring.holding = self.formation.holding = False
+            self.pace.hold(False)
         self.sync()
         self.decided.emit(allowed)
 
@@ -747,7 +823,9 @@ class Island(QWidget):
     def _pick_state(self) -> str:
         if self.confirming:
             return "confirm"
-        if self.running:
+        if self.watching:
+            return "teach"
+        if self.running and not (self.paused and self.asking):
             return "work"
         if self.asking:
             return "ask"
@@ -761,15 +839,17 @@ class Island(QWidget):
             note = self.rest_note.sizeHint().width() + 9 if not self.rest_note.isHidden() else 0
             return 98 + self.rest_label.natural_width() + note, 38, 19
         if state == "tick":
-            return 62 + self.tick_label.natural_width(), 38, 19
+            return 62 + self.tick_label.natural_width() + (62 if not self.undo_btn.isHidden() else 0), 38, 19
         if state == "ask":
             return 680, 60 + 1 + len(self.rows) * 48 + (16 if self.rows else 0) + 1 + 41, 22
+        if state == "teach":
+            return max(400, min(620, 270 + self.teach_label.natural_width() + self.teach_count.sizeHint().width())), 56, 28
         if state == "listen":
             return max(380, min(640, 150 + self.listen_label.natural_width())), 52, 26
         if state == "work":
             if self.expanded:
                 return 780, 74 + 1 + 240, 24
-            return 770 if self.time_label.text() else 620, 74 + (70 if self.cards_box.count() else 0), 24
+            return 780 if self.time_label.text() or self.phone or self.paused else 620, 74 + (70 if self.cards_box.count() else 0), 24
         if state == "confirm":
             lines = self.confirm_text.heightForWidth(420 - 44)
             return 420, 164 + max(20, min(lines, 240)), 24

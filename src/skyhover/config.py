@@ -95,6 +95,9 @@ class SkyHoverSettings:
     provider: str = "claude-code:sonnet"
     mode: str = "dry-run"
     safety_mode: str = "safety"
+    keep_way_back: bool = True  # list the user's folders and copy the open document before a job, for undo
+    check_results: str = "auto"  # look at the result before saying done: "auto" (bigger jobs) | "always" | "never"
+    ask_new_app: str = "phone"  # ask before a job uses another program: "phone" (jobs from the phone) | "always" | "never"
     background_app: str = ""
     vision_mode: str = "auto"  # auto (UIA fast path + vision fallback) | always
     mic_device: str = ""  # "" = auto Windows WASAPI default
@@ -111,6 +114,8 @@ class SkyHoverSettings:
     hard_model: str = "claude-code:opus"  # takes over demanding jobs; "" = always the main model
     step_pace: dict[str, float] = field(default_factory=dict)  # seconds per plan step, by model, for estimates
     max_helpers: int = 3  # helpers the main model may run at once
+    phone_control: bool = False  # the phone page, on the user's own Tailscale network
+    phone_touch: bool = False  # phones may also use the mouse and keyboard
     hide_from_recordings: bool = False  # Windows then treats SkyHover as protected, which stops NVIDIA recording
     island_pos: list[int] = field(default_factory=list)  # [centre x, top y]; empty = top centre
     display_mode: str = "active"  # "active" | "1" | "2" | ...
@@ -118,7 +123,10 @@ class SkyHoverSettings:
     show_toast: bool = True  # sleek non-intrusive pill toast on active monitor
     speak_answers: bool = True  # read answers and questions aloud; finished actions stay silent
     eyes_free: bool = False  # voice guidance: everything is spoken, for people who cannot see the screen
-    voice_name: str = "F1"  # F1-F5, M1-M5 or "windows"
+    known_names: list[str] = field(default_factory=list)  # names to listen for: people, projects, programs
+    use_screen_reader: bool = True  # speak through NVDA or JAWS while one is running
+    voice_name: str = "anna"  # for English: anna, vera (warm), F1-F5, M1-M5 or "windows"
+    voice_french: str = "estelle"  # for French: estelle (warm), F1-F5, M1-M5 or "windows"
     voice_speed: float = 1.05
     screen_cache: bool = False  # True = keep the active window's text in RAM (never on disk)
     cache_blocked_apps: list[str] = field(default_factory=lambda: list(DEFAULT_BLOCKED_APPS))
@@ -147,6 +155,8 @@ class SkyHoverSettings:
         filtered = {k: v for k, v in raw.items() if k in valid_fields}
         cfg = cls(**filtered)
         cfg._path = path
+        if "voice_french" not in raw and "voice_name" in raw:  # from when one voice spoke both
+            cfg.voice_name, cfg.voice_french = ("anna", "estelle") if cfg.voice_name == "F1" else (cfg.voice_name, cfg.voice_name)
         if "setup_done" not in raw:
             cfg.setup_done = True  # from before that screen existed
         if "subagent_provider" not in raw and raw.get("tier_fast_provider"):

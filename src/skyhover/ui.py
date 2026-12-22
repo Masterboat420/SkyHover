@@ -8,15 +8,17 @@ import ctypes
 import re
 import sys
 import threading
+from collections.abc import Sequence
 from ctypes import wintypes
+from functools import partial
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractNativeEventFilter, QDate, QLocale, QObject, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QAction, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QInputDialog, QListWidgetItem, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QInputDialog, QLabel, QListWidgetItem, QMenu, QSystemTrayIcon, QWidget
 
 from freefall.capture.displays_win import list_displays
 
-from . import accounts, fusion, natural_voice
+from . import accounts, connectors, fusion, natural_voice, warm_voice
 from .config import (
     KEYS_PATH,
     LOGO_ICO_PATH,
@@ -27,13 +29,19 @@ from .config import (
     save_api_keys,
     short_model,
 )
-from .engine import EngineCallbacks, SkyHoverEngine, is_hard
+from .engine import EngineCallbacks, SkyHoverEngine, is_hard, valid_step
 from .island import Island, Suggestion
+from .screen_cache import is_blocked
 from .overlay import ScreenOverlay
+from .phone import PhoneLink
 from .providers import detect_installed_clis, is_warm_cli_provider
-from .settings_window import SettingsWindow
+from .settings_window import Combo, SettingsWindow, button
 from .setup_window import SetupWindow
-from .theme import pixmap
+from .theme import Switch, pixmap
+from .undo import wants_undo
+from . import screenreader, teach, whereabouts
+from .uia import extract_foreground_uia
+from .whereabouts import Whereabouts
 from .voice import ContinuousVoiceListener, VoiceRecorder, diagnose_recording, list_input_devices, test_microphone
 from .wording import end_message, guidance_switch, say, spoken_time, wants_repeat, yes_or_no
 from .workflows import WorkflowStore
@@ -64,6 +72,7 @@ COMMANDS = (
     ("/bg ", "Look something up with a helper", "/bg question"),
     ("/save ", "Save the last task as a workflow", "/save name"),
     ("/workflows", "Show saved workflows", "/workflows"),
+    ("/watch ", "Show SkyHover how you do something", "/watch what you do"),
     ("/remember ", "Remember a fact", "/remember fact"),
     ("/memory", "Show what is remembered", "/memory"),
     ("/clear-memory", "Forget everything", "/clear-memory"),
@@ -113,6 +122,9 @@ class SkyHoverUI(QObject):
     _sig_context = Signal(int, int)
     _sig_approval = Signal(str, str, object)
     _sig_finished = Signal(bool, list)
+    _sig_whereabouts = Signal(str)
+    _sig_lesson = Signal(int)
+    _sig_connectors = Signal()
     _sig_voice_text = Signal(str)
     _sig_voice_started = Signal(str)
     _sig_voice_level = Signal(float)
@@ -121,6 +133,7 @@ class SkyHoverUI(QObject):
     _sig_vad_begin = Signal()
     _sig_speaking = Signal(bool)
     _sig_voice_model = Signal(str)
+    _sig_voice_wanted = Signal(str)
     _sig_vad_partial = Signal(str)
     _sig_vad_pause = Signal(str)
     _sig_vad_resume = Signal()
@@ -152,7 +165,11 @@ class SkyHoverUI(QObject):
         self.listener = ContinuousVoiceListener("parakeet:v3", silence_ms=settings.vad_silence_ms)
         self.speaker = self.engine.speaker
         self.speaker.set_speaking_callback(self._speaking_changed)
-        self.speaker.voice, self.speaker.speed = settings.voice_name, settings.voice_speed
+        self._voices_asked: set[str] = set()
+        self._set_voices()
+        self.speaker.on_missing = self._sig_voice_wanted.emit
+        self.speaker.use_reader = settings.use_screen_reader
+        self._places = Whereabouts()
         self.island = Island()
         self.window = SettingsWindow()
         self.window.setWindowIcon(make_tray_icon())
@@ -164,6 +181,9 @@ class SkyHoverUI(QObject):
         self._by_voice = False  # the last request was spoken, so an answer probably is too
         self._spoken_answer = False
         self._fetching = False
+        self._last_words = ""
+        self._watcher: teach.Watcher | None = None  # while the user shows how something is done
+        self._remote = False  # the last request came from a phone, so nobody may be at the PC
         self._wants_answer = False  # a question was asked; listen once it has been read
         self._answer_mic = False  # the microphone was opened only for that answer
         self._question = ""  # the open yes-or-no question, as it was read
@@ -195,6 +215,10 @@ class SkyHoverUI(QObject):
         if enable_hotkey and sys.platform == "win32":
             self._register_hotkeys()
         self.refresh_workflows()
+        self.phone = PhoneLink(self)
+        self._sig_connectors.connect(self._show_connectors)
+        self.engine.connectors.on_change = self._sig_connectors.emit
+        self._show_connectors()
         self._refresh_status()
         self.engine.exclude_hwnds = [int(w.winId()) for w in (self.island, self.overlay, self.window)]
         self._apply_capture()
@@ -207,6 +231,9 @@ class SkyHoverUI(QObject):
     def close(self) -> None:
         with contextlib.suppress(RuntimeError, TypeError):
             QApplication.instance().focusChanged.disconnect(self._read_focus)
+        if self._watcher is not None:
+            self._watcher.stop()
+        self.phone.close()
         self._release_hotkeys()
         if self.listener.is_running:
             self.listener.stop()
@@ -227,6 +254,9 @@ class SkyHoverUI(QObject):
         i.dismissed.connect(self.close_ask)
         i.mic_clicked.connect(self.toggle_voice)
         i.stop_clicked.connect(lambda: self.engine.stop("Stopped"))
+        i.undo_clicked.connect(self.offer_undo)
+        i.lesson_over.connect(self.end_lesson)
+        i.resume_clicked.connect(lambda: self.engine.give_back())
         i.memory_clicked.connect(lambda: self.window.memory_switch.setChecked(not self.settings.persistent_memory))
         i.settings_clicked.connect(lambda: self._open_settings("Models"))
         i.decided.connect(self._on_decided)
@@ -243,6 +273,8 @@ class SkyHoverUI(QObject):
         self._sig_context.connect(self._on_context)
         self._sig_approval.connect(self._on_approval)
         self._sig_finished.connect(self._on_finished)
+        self._sig_whereabouts.connect(self._on_whereabouts)
+        self._sig_lesson.connect(lambda n: self._watcher and self.island.set_watching(True, self._watcher.lesson.goal, n))
         self._sig_voice_text.connect(self._on_voice_text)
         self._sig_voice_started.connect(self._on_voice_started)
         self._sig_voice_level.connect(lambda level: self._on_level(level))
@@ -253,6 +285,7 @@ class SkyHoverUI(QObject):
         self._sig_vad_begin.connect(self._answer_timer.stop)
         self._sig_speaking.connect(self._on_speaking)
         self._sig_voice_model.connect(self.window.say_status.setText)
+        self._sig_voice_wanted.connect(self.fetch_voice)
         self._sig_vad_partial.connect(self._on_words)
         self._sig_vad_pause.connect(self._on_pause)
         self._sig_vad_resume.connect(self.engine.drop_prepared)
@@ -294,31 +327,48 @@ class SkyHoverUI(QObject):
         w.mode_combo.currentIndexChanged.connect(self._on_mode)
         w.app_edit.textChanged.connect(lambda t: self._save(background_app=t.strip()))
         w.safety_switch.toggled.connect(self._on_safety)
+        w.check_combo.currentIndexChanged.connect(lambda: self._save(check_results=w.check_combo.currentData()))
         w.vision_combo.currentIndexChanged.connect(lambda: self._save(vision_mode=w.vision_combo.currentData()))
         w.display_combo.currentIndexChanged.connect(
             lambda: self._save(display_mode=str(w.display_combo.currentData() or "active"))
         )
         w.capture_switch.toggled.connect(self._on_capture)
+        w.reader_switch.toggled.connect(self._on_reader_switch)
         w.tts_switch.toggled.connect(lambda on: self._save(speak_answers=on))
         w.mic_combo.currentIndexChanged.connect(lambda: self._save(mic_device=str(w.mic_combo.currentData() or "")))
         w.hands_free_switch.toggled.connect(self._on_hands_free)
         w.ahead_switch.toggled.connect(self._on_work_ahead)
         w.guide_switch.toggled.connect(self._on_guidance)
         w.voice_combo.currentIndexChanged.connect(self._on_voice_choice)
+        w.french_combo.currentIndexChanged.connect(self._on_voice_choice)
         w.speed_combo.currentIndexChanged.connect(self._on_voice_choice)
-        w.hear_btn.clicked.connect(lambda: self.speaker.speak(say("sample", self.engine.speaker_language)))
+        w.names_edit.editingFinished.connect(
+            lambda: self._save(known_names=[n.strip() for n in w.names_edit.text().split(",") if n.strip()][:60])
+        )
+        w.hear_btn.clicked.connect(lambda: self.speaker.speak(say("sample", "en"), "en"))
+        w.hear_french_btn.clicked.connect(lambda: self.speaker.speak(say("sample", "fr"), "fr"))
         w.refresh_mic_btn.clicked.connect(self._fill_mics)
         w.test_mic_btn.clicked.connect(self._test_mic)
         w.memory_switch.toggled.connect(self._on_memory)
         w.view_memory_btn.clicked.connect(self._show_memory)
         w.clear_memory_btn.clicked.connect(self._clear_memory)
         w.cache_switch.toggled.connect(self._on_cache)
+        w.back_switch.toggled.connect(lambda on: self._save(keep_way_back=on))
+        w.undo_btn.clicked.connect(lambda: self.offer_undo() or self.island.show_result(False, "There is nothing I can undo."))
+        w.clear_undo_btn.clicked.connect(self.engine.net.clear)
         w.view_cache_btn.clicked.connect(self._show_cache)
         w.clear_cache_btn.clicked.connect(self.engine.screen_cache.clear)
         w.blocked_edit.editingFinished.connect(self._on_blocked)
         w.run_wf_btn.clicked.connect(self._run_selected_workflow)
         w.wf_list.itemDoubleClicked.connect(lambda _i: self._run_selected_workflow())
         w.save_wf_btn.clicked.connect(self.save_last_workflow)
+        w.add_connector_btn.clicked.connect(self._add_connector)
+        w.connector_text.returnPressed.connect(self._add_connector)
+        w.import_connectors_btn.clicked.connect(self._import_connectors)
+        w.teach_btn.clicked.connect(self._teach_from_settings)
+        w.wf_list.currentItemChanged.connect(lambda *_a: self._show_steps())
+        w.wf_steps.textChanged.connect(lambda: w.save_steps_btn.setEnabled(True))
+        w.save_steps_btn.clicked.connect(self._save_steps)
         w.del_wf_btn.clicked.connect(self._delete_selected_workflow)
         w.save_keys_btn.clicked.connect(self._save_keys)
 
@@ -338,15 +388,20 @@ class SkyHoverUI(QObject):
         w.app_edit.setText(s.background_app)
         w.safety_switch.setChecked(s.safety_mode == "safety")
         w.vision_combo.pick(s.vision_mode)
+        w.check_combo.pick(s.check_results)
         w.capture_switch.setChecked(s.hide_from_recordings)
         w.tts_switch.setChecked(s.speak_answers)
+        w.reader_switch.setChecked(s.use_screen_reader)
         w.hands_free_switch.setChecked(s.hands_free_voice)
         w.ahead_switch.setChecked(s.work_ahead)
         w.guide_switch.setChecked(s.eyes_free)
         w.voice_combo.pick(s.voice_name)
+        w.french_combo.pick(s.voice_french)
+        w.names_edit.setText(", ".join(s.known_names))
         w.speed_combo.pick(min((w.speed_combo.itemData(i) for i in range(w.speed_combo.count())), key=lambda v: abs(v - s.voice_speed)))
         w.memory_switch.setChecked(s.persistent_memory)
         w.cache_switch.setChecked(s.screen_cache)
+        w.back_switch.setChecked(s.keep_way_back)
         w.blocked_edit.setText(", ".join(s.cache_blocked_apps))
         w.blocked_edit.setCursorPosition(0)
         for var, value in load_api_keys(self.keys_path).items():
@@ -622,6 +677,8 @@ class SkyHoverUI(QObject):
     def _ask_aloud(self, question: str) -> None:
         self._question = question
         self._spoken_answer = False
+        if self._remote and not self.settings.eyes_free:
+            return  # it is answered on the phone, not in an empty room
         if self.settings.speak_answers or self.settings.eyes_free:
             self.speaker.speak(question)
         self._expect_answer()
@@ -637,31 +694,54 @@ class SkyHoverUI(QObject):
             self.window.safety_switch.setChecked(True)
         self.speaker.speak(say("guide_on" if on else "guide_off", self.engine.speaker_language))
 
+    def _on_reader_switch(self, on: bool) -> None:
+        self._save(use_screen_reader=on)
+        self.speaker.use_reader = on
+
+    def _set_voices(self) -> None:
+        s = self.settings
+        self.speaker.voice, self.speaker.voice_french, self.speaker.speed = s.voice_name, s.voice_french, s.voice_speed
+
     def _on_voice_choice(self) -> None:
         w = self.window
-        self._save(voice_name=str(w.voice_combo.currentData()), voice_speed=float(w.speed_combo.currentData()))
-        self.speaker.voice, self.speaker.speed = self.settings.voice_name, self.settings.voice_speed
-        self.fetch_voice()
+        self._save(voice_name=str(w.voice_combo.currentData()), voice_french=str(w.french_combo.currentData()), voice_speed=float(w.speed_combo.currentData()))
+        self._set_voices()
+        self.fetch_voice("fr" if self.sender() is w.french_combo else "")
 
-    def fetch_voice(self) -> None:
-        """Download the natural voice once, in the background. Windows' voice speaks until then."""
-        if not self.may_download or self._fetching or self.settings.voice_name == "windows" or natural_voice.installed():
+    def _wanted_voices(self) -> list[tuple[str, int, object]]:
+        """(what it is called, size in MB, its installer) for chosen voices that are not on this PC."""
+        out: list[tuple[str, int, object]] = []
+        french_here = self.engine.speaker_language == "fr" or QLocale.system().language() == QLocale.Language.French
+        for lang, voice in (("en", self.settings.voice_name), ("fr", self.settings.voice_french)):
+            if voice in warm_voice.VOICES:
+                if (lang == "en" or french_here or lang in self._voices_asked) and not warm_voice.installed(lang):
+                    out.append(("the warm voice", warm_voice.size_mb(lang), partial(warm_voice.install, lang)))
+            elif voice != "windows" and not natural_voice.installed() and not any(o[0] == "the natural voice" for o in out):
+                out.append(("the natural voice", natural_voice.SIZE_MB, natural_voice.install))
+        return out
+
+    def fetch_voice(self, lang: str = "") -> None:
+        """Download the chosen voices once, in the background. Another voice speaks until then."""
+        if lang:
+            self._voices_asked.add(lang)
+        if not self.may_download or self._fetching or not (wanted := self._wanted_voices()):
             return
         self._fetching = True
 
         def _work() -> None:
-            last = [-1]
-
-            def _progress(share: float) -> None:
-                if (percent := int(share * 100)) != last[0]:
-                    last[0] = percent
-                    self._sig_voice_model.emit(f"Downloading the natural voice, {percent}% of {natural_voice.SIZE_MB} MB. Until then you hear the Windows voice.")
-
             try:
-                natural_voice.install(_progress)
-                self._sig_voice_model.emit("The natural voice is ready. It runs on this PC.")
+                for name, size, install in wanted:
+                    last = [-1]
+
+                    def _progress(share: float) -> None:
+                        if (percent := int(share * 100)) != last[0]:
+                            last[0] = percent
+                            self._sig_voice_model.emit(f"Downloading {name}, {percent}% of {size} MB. Until then you hear another one.")
+
+                    install(_progress)  # type: ignore[operator]
+                self._sig_voice_model.emit("The voices are ready. They run on this PC.")
             except Exception:
-                self._sig_voice_model.emit("The natural voice didn't download. SkyHover tries again next time; until then you hear the Windows voice.")
+                self._sig_voice_model.emit("The voice didn't download. SkyHover tries again next time; until then you hear another one.")
             finally:
                 self._fetching = False
 
@@ -716,7 +796,7 @@ class SkyHoverUI(QObject):
             self.setup.voice_wanted.connect(lambda: self._on_guidance(not self.settings.eyes_free))
             self.engine.exclude_hwnds.append(int(self.setup.winId()))
         self.setup.open()
-        if not self.settings.setup_done and not self.settings.eyes_free and not screen_reader_running():
+        if not self.settings.setup_done and not self.settings.eyes_free and (not screen_reader_running() or self.speaker.reader.name):
             self.speaker.speak(say("welcome", "en"), "en")
 
     def _use_account(self, account: str) -> None:
@@ -743,7 +823,7 @@ class SkyHoverUI(QObject):
     # Asking ----------------------------------------------------------------------
 
     def open_ask(self) -> None:
-        if self.engine.is_running or self.island.confirming:
+        if (self.engine.is_running and not self.engine.paused) or self.island.confirming:
             return
         if not self.island.isVisible():
             self.island.show()
@@ -805,12 +885,12 @@ class SkyHoverUI(QObject):
         else:
             self.submit(command)
 
-    def submit(self, text: str, *, by_voice: bool = False) -> None:
-        """Run a request or a /command."""
+    def submit(self, text: str, *, by_voice: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = ()) -> None:
+        """Run a request or a /command. `remote`: it was asked for on a phone, which shows `display`."""
         text = text.strip()
         if not text:
             return
-        self._by_voice = by_voice
+        self._by_voice, self._remote, self._last_words = by_voice, remote, text
         self._answered()
         if (guide := guidance_switch(text)) is not None or wants_repeat(text):
             self.engine.drop_prepared()
@@ -823,6 +903,21 @@ class SkyHoverUI(QObject):
             return
         self.island.input.clear()
         self.close_ask()
+        if self._watcher is not None:
+            if teach.says_finished(text) or text.lower().strip(" .,!?") in _VOICE_STOP_PHRASES:
+                self.end_lesson(teach.says_finished(text))
+            return
+        if not remote and not self.engine.is_running and (goal := teach.asked_to_watch(text)) is not None:
+            self.engine.drop_prepared()
+            self.start_lesson(goal)
+            return
+        if (kind := whereabouts.asks(text)) and not self.engine.is_running:
+            self.engine.drop_prepared()
+            self._tell_whereabouts(kind)
+            return
+        if wants_undo(text) and not self.engine.is_running and self.offer_undo():
+            self.engine.drop_prepared()
+            return
         if _OWN_SETTINGS_RE.match(text):
             self.engine.drop_prepared()
             self._open_settings()
@@ -838,6 +933,8 @@ class SkyHoverUI(QObject):
                 self._save_workflow(rest)
             case "/workflows":
                 self._open_settings("Workflows")
+            case "/watch":
+                self.start_lesson(rest)
             case "/memory":
                 self._show_memory()
             case "/remember" if rest:
@@ -855,11 +952,119 @@ class SkyHoverUI(QObject):
             case name if name.startswith("/"):
                 self.island.show_result(False, f"I don't know {name}, or it needs something after it.")
             case _:
+                if self.engine.paused:  # "carry on", or what to do differently
+                    self.engine.drop_prepared()
+                    self.engine.give_back(text)
+                    return
                 if self.engine.is_running:
                     return
                 self._recent = [text, *(r for r in self._recent if r != text)][:8]
                 if not self._offer_fusion(text):
-                    self.engine.submit_task(text)
+                    self.engine.submit_task(text, remote=remote, display=display, spoken=spoken or by_voice, also=also)
+
+    def start_lesson(self, goal: str = "") -> None:
+        """Take notes while the user does something themself."""
+        if self._watcher is not None or self.engine.is_running or self.island.confirming:
+            return
+        blocked = self.settings.cache_blocked_apps
+        self._watcher = teach.Watcher(
+            teach.Lesson(goal),
+            private=lambda app, title: is_blocked(app, title, blocked),
+            own=lambda: self.engine.exclude_hwnds,
+            to_shot=self.engine.to_shot,
+            on_step=self._sig_lesson.emit,
+            app_name=teach.program_name,
+        )
+        self.close_ask()
+        self.island.show()
+        self.island.set_watching(True, goal)
+        self._watcher.start()
+        self.speaker.tone("listen")
+        if self.settings.eyes_free:
+            self.speaker.speak(say("watching", self.engine.speaker_language))
+
+    def end_lesson(self, keep: bool) -> None:
+        watcher, self._watcher = self._watcher, None
+        if watcher is None:
+            return
+        steps, lesson = watcher.stop(), watcher.lesson
+        self.island.set_watching(False)
+        if not keep or not steps:
+            text = watcher.error or ("" if not keep else "I didn't see any steps, so nothing was saved.")
+            if text:
+                self.island.show_result(False, text)
+            return
+        name = lesson.goal or f"Task shown {QDate.currentDate().toString('d MMM')} {QTime.currentTime().toString('HH:mm')}"
+        self.workflows.save_workflow(name, steps, description=lesson.goal, taught=True)
+        self.refresh_workflows()
+        private = f" I noted nothing in private windows ({lesson.skipped} times)." if lesson.skipped else ""
+        text = f"Learned \u201c{name}\u201d in {len(steps)} step{'s' if len(steps) != 1 else ''}. Say its name to have it done.{private}"
+        self.island.show_result(True, text)
+        if self.settings.eyes_free:
+            self.speaker.speak(text)
+
+    def _show_steps(self) -> None:
+        name = self._selected_workflow()
+        wf = self.workflows.get_workflow(name) if name else None
+        self.window.wf_steps.setPlainText("\n".join(wf.commands) if wf else "")
+        self.window.wf_steps.setVisible(wf is not None)
+        self.window.wf_note.setText("")
+        self.window.save_steps_btn.setEnabled(False)
+
+    def _save_steps(self) -> None:
+        wf = self.workflows.get_workflow(self._selected_workflow() or "")
+        lines = [line.strip() for line in self.window.wf_steps.toPlainText().splitlines() if line.strip()]
+        if wf is None or not lines:
+            return
+        if bad := next((line for line in lines if not valid_step(line)), None):
+            self.window.wf_note.setText(f"I don't understand this step: {bad[:80]}")
+            return
+        self.workflows.save_workflow(wf.name, lines, description=wf.description, mode=wf.mode, app=wf.app, hotkey=wf.hotkey, taught=wf.taught)
+        self.window.wf_note.setText("Saved.")
+        self.window.save_steps_btn.setEnabled(False)
+
+    def _tell_whereabouts(self, kind: str) -> None:
+        """Answer from what Windows knows about the window in front: at once, without a model or a click."""
+        lang = natural_voice.language(self._last_words, self.engine.speaker_language)
+
+        def _work() -> None:
+            try:
+                seen = extract_foreground_uia(mapping=None, exclude_hwnds=self.engine.exclude_hwnds)
+                focus = screenreader.focused_control() if kind == "where" else ("", "", "")
+                text = self._places.answer(kind, seen.process_name, seen.window_title, seen.elements, focus, lang)
+            except Exception as exc:
+                text = f"I couldn't read this window. {exc}"
+            self._sig_whereabouts.emit(text)
+
+        threading.Thread(target=_work, name="skyhover-where", daemon=True).start()
+
+    def _on_whereabouts(self, text: str) -> None:
+        self.island.show_result(True, text)
+        self.phone.note(text)
+        if self._remote and not self.settings.eyes_free:
+            self.phone.say(text)
+        else:
+            self.speaker.speak(text)
+
+    def offer_undo(self) -> bool:
+        """Ask before going back. False if there is nothing of ours to undo: then "undo" is for the program in front."""
+        found = self.engine.net.last()
+        if found is None:
+            return False
+
+        def _answer(yes: bool) -> None:
+            if not yes:
+                self.island.clear_result()
+                return
+            ok, text = self.engine.net.undo()
+            self.island.show_result(ok, text)
+            self.phone.note(text, bad=not ok)
+            if self.settings.eyes_free or self._by_voice:
+                self.speaker.speak(text)
+
+        what = self.engine.net.describe(found[1])
+        self._ask("Undo the last job?", f"I'll {what}.", f"You asked: {found[1].what[:90]}", "Undo", "Keep it", _answer)
+        return True
 
     def _offer_fusion(self, text: str) -> bool:
         """Before a demanding Fusion job, suggest the connection it needs. True if a question is now open."""
@@ -877,7 +1082,7 @@ class SkyHoverUI(QObject):
 
         def _answer(yes: bool) -> None:
             if not yes:
-                self.engine.submit_task(text)
+                self.engine.submit_task(text, remote=self._remote)
                 return
             try:
                 fusion.install()
@@ -895,7 +1100,7 @@ class SkyHoverUI(QObject):
                 "Exact parts need the connection",
                 "Carry on",
                 "I'll restart it",
-                lambda yes: self.engine.submit_task(text) if yes else self.island.clear_result(),
+                lambda yes: self.engine.submit_task(text, remote=self._remote) if yes else self.island.clear_result(),
             )
         else:
             self._ask(
@@ -908,12 +1113,16 @@ class SkyHoverUI(QObject):
             )
         return True
 
-    def _ask(self, title: str, text: str, reason: str, yes: str, no: str, then) -> None:
-        """A question from SkyHover itself, on the same card as permissions."""
+    def _ask(self, title: str, text: str, reason: str, yes: str, no: str, then, *, private: bool = False) -> None:
+        """A question from SkyHover itself, on the same card as permissions. `private`: not shown on phones."""
+        if private:
+            self._remote = False
         self._choice = then
         if not self.island.isVisible():
             self.island.show()
         self.island.ask_permission(text, reason, title=title, yes=yes, no=no)
+        if not private:
+            self.phone.question(title, text, reason, yes, no)
         self._ask_aloud(f"{title} {text} {say('yes_no', 'en')}")
 
     # A run -------------------------------------------------------------------------
@@ -928,7 +1137,7 @@ class SkyHoverUI(QObject):
             i.formation.lead_name = self._lead
         elif kind == "step":
             i.set_step(data["text"])
-        elif kind == "thinking":
+        elif kind == "thinking" and not i.paused:
             i.set_step(data["text"], record=False, warn=data.get("stalled", False))
         elif kind == "model":
             i.formation.lead_name = self._lead = data["name"]
@@ -952,13 +1161,22 @@ class SkyHoverUI(QObject):
                 i.show_result(data["ok"], data["text"])
             else:
                 self._append_log("say", data["text"])
+        elif kind == "paused":
+            i.set_paused(True, "You have control" if data["who"] == "you" else f"{data['who']} has control")
+            if self.settings.eyes_free or self._by_voice:
+                self.speaker.speak(say("you_have_it", self.engine.speaker_language))
+        elif kind == "resumed":
+            i.set_paused(False)
+            if self.settings.eyes_free:
+                self.speaker.speak(say("carrying_on", self.engine.speaker_language))
         elif kind == "end":
             i.decide(False)  # a stop also answers an open question
             self._learn_pace()
             asks = data.get("asks", False)
-            i.end_work(data["ok"], end_message(data["text"]), question=asks)
-            if asks:
+            i.end_work(data["ok"], end_message(data["text"]), question=asks, checked=data.get("checked") == "ok", undo=bool(data.get("undo")))
+            if asks and not (self._remote and not self.settings.eyes_free):
                 self._expect_answer()
+        self.phone.activity(kind, data)
 
     def _usual_pace(self) -> float:
         known = self.settings.step_pace if isinstance(self.settings.step_pace, dict) else {}
@@ -1002,9 +1220,11 @@ class SkyHoverUI(QObject):
             self.island.show()
         self._remember_window()
         self.island.ask_permission(cmd_text, reason)
+        self.phone.question("Allow this step?", cmd_text, reason, "Allow once", "Don't allow")
         self._ask_aloud(self.engine.spoken_request)
 
     def _on_decided(self, allowed: bool) -> None:
+        self.phone.question()
         self._answered()
         if not self._spoken_answer:
             self.speaker.stop()  # answered by hand, perhaps before the question was read to the end
@@ -1046,6 +1266,87 @@ class SkyHoverUI(QObject):
         w.save_wf_btn.setEnabled(bool(self.engine.last_run_commands))
         self._rebuild_tray_menu()
         self._register_workflow_hotkeys()
+
+    def _show_connectors(self) -> None:
+        w, known = self.window, self.engine.connectors
+        while item := w.connectors_box.takeAt(0):
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        for name, c in sorted(known.all.items()):
+            w.connectors_box.addWidget(self._connector_row(name, c, known.state(name)))
+        w.connectors_group.setVisible(bool(known.all))
+
+    def _connector_row(self, name: str, c: connectors.Connector, state: str) -> QWidget:
+        row = QWidget()
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 9, 0, 9)
+        line.setSpacing(9)
+        about = QLabel(f"{name}\n{state}")
+        about.setToolTip(c.about)
+        about.setWordWrap(True)
+        line.addWidget(about, 1)
+        ask = Combo(f"When {name} asks first", 190)
+        for label, how in (("Ask before changes", "changes"), ("Always ask", "always"), ("Never ask", "never")):
+            ask.addItem(label, how)
+        ask.pick(c.ask)
+        ask.currentIndexChanged.connect(lambda: self._change_connector(name, ask=str(ask.currentData())))
+        line.addWidget(ask)
+        on = Switch(name=f"Use {name}")
+        on.setChecked(c.on)
+        on.toggled.connect(lambda yes: self._change_connector(name, on=yes))
+        line.addWidget(on)
+        remove = button("Remove")
+        remove.setAccessibleName(f"Remove {name}")
+        remove.clicked.connect(lambda: self._change_connector(name))
+        line.addWidget(remove)
+        return row
+
+    def _change_connector(self, name: str, **changes) -> None:
+        known = self.engine.connectors
+        if name not in known.all:
+            return
+        for key, value in changes.items():
+            setattr(known.all[name], key, value)
+        if not changes:
+            del known.all[name]
+        known.save()
+        self.engine.refresh_connectors()
+        QTimer.singleShot(0, self._show_connectors)
+
+    def _add_connector(self) -> None:
+        w = self.window
+        new = connectors.typed_in(w.connector_name.text(), w.connector_text.text())
+        if new is None:
+            w.connector_note.setText("Give it a name, and paste its web address, its command or its settings.")
+        elif not self.engine.connectors.add(new):
+            w.connector_note.setText(f"There is already one called {new.name}.")
+        else:
+            w.connector_note.setText(f"Added {new.name}.")
+            w.connector_name.clear()
+            w.connector_text.clear()
+            self.engine.refresh_connectors()
+        self._show_connectors()
+
+    def _import_connectors(self) -> None:
+        """What other apps have, switched off at first: the user decides what SkyHover may run."""
+        found, added = connectors.elsewhere(), []
+        for entries in found.values():
+            for c in entries:
+                c.on = False
+                if self.engine.connectors.add(c):
+                    added.append(c.name)
+        self.window.connector_note.setText(
+            f"Found {', '.join(added)}. Switch on what you want to use." if added
+            else "Everything found there is in the list already." if found else "No connectors were found in other apps."
+        )  # fmt: skip
+        self._show_connectors()
+
+    def _teach_from_settings(self) -> None:
+        goal, ok = QInputDialog.getText(self.window, "Show SkyHover a task", "What are you going to do? For example: send the monthly report")
+        if ok:
+            self.window.showMinimized()
+            self.start_lesson(goal.strip())
 
     def save_last_workflow(self) -> None:
         name, ok = QInputDialog.getText(self.window, "Save workflow", "Name this workflow:")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 import time
 from ctypes import wintypes
@@ -126,6 +127,58 @@ def _find_target_hwnd(exclude_hwnds: Sequence[int] = ()) -> int:
             break
         if _is_usable(cur):
             return cur
+    return 0
+
+
+def open_names(exclude_hwnds: Sequence[int] = ()) -> list[str]:
+    """What people call the open windows: the program's own name, as its title or its file gives it."""
+    if sys.platform != "win32":
+        return []
+    user32, names = ctypes.WinDLL("user32"), []
+
+    def _see(hwnd, _param) -> bool:
+        cloaked, title = wintypes.DWORD(0), ctypes.create_unicode_buffer(300)
+        if hwnd in exclude_hwnds or not user32.IsWindowVisible(hwnd) or not user32.GetWindowTextW(hwnd, title, 300):
+            return True
+        ctypes.WinDLL("dwmapi").DwmGetWindowAttribute(wintypes.HWND(hwnd), 14, ctypes.byref(cloaked), 4)
+        if cloaked.value or user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW or title.value == "Program Manager":
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return True
+        parts = [p.strip() for p in re.split(r"\s+[-\u2013\u2014|]\s+", title.value)]
+        program = re.sub(r"\.exe$", "", _process_name_for_pid(pid.value), flags=re.I)
+        names.extend(p for p in (parts[-1], program) if 3 < len(p) <= 30)
+        return True
+
+    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows(kind(_see), 0)
+    return list({n.lower(): n for n in reversed(names)}.values())
+
+
+def top_window_on(area: tuple[int, int, int, int], exclude_hwnds: Sequence[int] = ()) -> int:
+    """The frontmost ordinary window whose middle is inside `area` (left, top, width, height), or 0."""
+    if sys.platform != "win32":
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    left, top, width, height = area
+    cur = int(user32.GetTopWindow(None) or 0)
+    for _ in range(400):
+        if not cur:
+            return 0
+        rect, name, cloaked = wintypes.RECT(), ctypes.create_unicode_buffer(32), wintypes.DWORD(0)
+        if cur not in exclude_hwnds and user32.IsWindowVisible(cur) and not user32.IsIconic(cur) and user32.GetWindowTextLengthW(cur):
+            user32.GetClassNameW(cur, name, 32)
+            user32.GetWindowRect(cur, ctypes.byref(rect))
+            ctypes.WinDLL("dwmapi").DwmGetWindowAttribute(cur, 14, ctypes.byref(cloaked), 4)  # hidden apps of Windows itself
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(cur, ctypes.byref(pid))
+            inside = left <= (rect.left + rect.right) / 2 < left + width and top <= (rect.top + rect.bottom) / 2 < top + height
+            tool = user32.GetWindowLongW(cur, GWL_EXSTYLE) & WS_EX_TOOLWINDOW
+            if inside and not tool and not cloaked.value and pid.value != os.getpid() and name.value not in ("Progman", "WorkerW", "Shell_TrayWnd"):
+                return cur
+        cur = int(user32.GetWindow(cur, GW_HWNDNEXT) or 0)
     return 0
 
 

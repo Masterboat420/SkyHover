@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -52,7 +53,7 @@ QPushButton:focus {{ border-color: {ACCENT}; }}
 QPushButton:disabled {{ color: #8b98a5; }}
 QPushButton#go {{ background: {ACCENT}; border-color: {ACCENT}; color: white; }}
 QPushButton#go:hover {{ background: #0067e0; }}
-QTextEdit, QListWidget#items {{
+QTextEdit, QPlainTextEdit, QListWidget#items {{
     background: #ffffff; border: 1px solid #dbe2e9; border-radius: 13px; padding: 8px; outline: none;
 }}
 QListWidget#items::item {{ padding: 9px 8px; border-radius: 8px; }}
@@ -180,6 +181,8 @@ class SettingsWindow(QWidget):
         self._models()
         self._behaviour()
         self._voice()
+        self._phone()
+        self._connectors()
         self._privacy()
         self._workflows()
         self._activity()
@@ -208,7 +211,7 @@ class SettingsWindow(QWidget):
         for i, name in enumerate(self._icons):
             self.nav.item(i).setIcon(icon(name, 18, "#ffffff" if i == index else SOFT))
 
-    _icons: tuple[str, ...] = ("helper", "cursor", "mic", "brain", "replay", "list", "key")
+    _icons: tuple[str, ...] = ("helper", "cursor", "mic", "phone", "plug", "brain", "replay", "list", "key")
 
     def _page(self, title: str, *, scroll: bool = True) -> QVBoxLayout:
         body = QWidget()
@@ -322,6 +325,10 @@ class SettingsWindow(QWidget):
         self.vision_combo.addItem("Text first, faster", "auto")
         self.vision_combo.addItem("Always use a screenshot", "always")
         g.row("How it reads the screen", "", self.vision_combo)
+        self.check_combo = Combo("Check the result", 290)
+        for label, value in (("After bigger jobs", "auto"), ("After every job", "always"), ("Never", "never")):
+            self.check_combo.addItem(label, value)
+        g.row("Check the result", "Looks at the screen once more before it says done. That takes a few seconds.", self.check_combo)
         self.display_combo = Combo("Monitor", 290)
         g.row("Monitor", "", self.display_combo)
         self.capture_switch = Switch(name="Hide SkyHover from recordings")
@@ -370,6 +377,11 @@ class SettingsWindow(QWidget):
         )
         self.refresh_mic_btn = button("Refresh list")
         self.test_mic_btn = button("Test")
+        self.names_edit = QLineEdit()
+        self.names_edit.setFont(font(14))
+        self.names_edit.setFixedWidth(330)
+        self.names_edit.setPlaceholderText("Dana Smith, Harbour Studio")
+        g.row("Names to listen for", "People, projects and programs you talk about. Separate them with commas.", self.names_edit)
         self.test_row = g.row("Test the microphone", "Records for 1.5 seconds.", self.refresh_mic_btn, self.test_mic_btn)
         col.addWidget(g)
         self.voice_status = note("Speech is recognised on this PC. Getting the speech model ready…")
@@ -385,14 +397,27 @@ class SettingsWindow(QWidget):
             self.guide_switch,
         )
         self.tts_switch = Switch(name="Read answers and questions aloud")
+        self.reader_switch = Switch(name="Speak through my screen reader")
+        g.row(
+            "Speak through my screen reader",
+            "While NVDA or JAWS is running, it reads what SkyHover says, in its voice and on a braille display.",
+            self.reader_switch,
+        )
         g.row("Read answers and questions aloud", "Finished actions stay silent.", self.tts_switch)
-        self.voice_combo = Combo("Voice", 200)
-        for kind, letter in (("Female", "F"), ("Male", "M")):
-            for n in range(1, 6):
-                self.voice_combo.addItem(f"{kind} {n}", f"{letter}{n}")
-        self.voice_combo.addItem("Windows voice", "windows")
-        self.hear_btn = button("Hear it")
-        g.row("Voice", "Speaks English and French.", self.hear_btn, self.voice_combo)
+        self.voice_combo, self.french_combo = Combo("English voice", 230), Combo("French voice", 230)
+        for combo, warm in (
+            (self.voice_combo, (("Anna, British, warm", "anna"), ("Vera, British, warm", "vera"))),
+            (self.french_combo, (("Estelle, warm", "estelle"),)),
+        ):
+            for label, name in warm:
+                combo.addItem(label, name)
+            for kind, letter in (("Female", "F"), ("Male", "M")):
+                for n in range(1, 6):
+                    combo.addItem(f"{kind} {n}", f"{letter}{n}")
+            combo.addItem("Windows voice", "windows")
+        self.hear_btn, self.hear_french_btn = button("Hear it"), button("Hear it")
+        g.row("English voice", "", self.hear_btn, self.voice_combo)
+        g.row("French voice", "", self.hear_french_btn, self.french_combo)
         self.speed_combo = Combo("Speaking speed", 200)
         for label, speed in (("Slow", 0.85), ("Normal", 1.05), ("Fast", 1.35), ("Very fast", 1.7)):
             self.speed_combo.addItem(label, speed)
@@ -401,6 +426,107 @@ class SettingsWindow(QWidget):
         self.say_status = note("Both speaking and listening happen on this PC.")
         self.say_status.setContentsMargins(4, 0, 0, 0)
         col.addWidget(self.say_status)
+        col.addStretch()
+
+    def _connectors(self) -> None:
+        col = self._page("Connectors")
+        col.addWidget(note(
+            "Connectors (MCP) let SkyHover do things in a program directly, without the mouse, so you can go on working meanwhile. "
+            "They work with every model. Add only connectors you trust: they run on this PC with your rights.", 14
+        ))  # fmt: skip
+        self.connectors_group = QFrame()
+        self.connectors_group.setObjectName("group")
+        self.connectors_box = QVBoxLayout(self.connectors_group)
+        self.connectors_box.setContentsMargins(16, 3, 16, 3)
+        self.connectors_box.setSpacing(0)
+        col.addWidget(self.connectors_group)
+        g = Group()
+        self.connector_name = QLineEdit()
+        self.connector_name.setPlaceholderText("Blender")
+        self.connector_text = QLineEdit()
+        self.connector_text.setPlaceholderText("Its address, command or settings")
+        for edit, width in ((self.connector_name, 150), (self.connector_text, 300)):
+            edit.setFont(font(14))
+            edit.setFixedWidth(width)
+        self.connector_name.setAccessibleName("Name of the connector")
+        self.connector_text.setAccessibleName("Address, command or settings of the connector")
+        self.add_connector_btn = button("Add", "go")
+        g.row("Add one", "Paste what its maker gives you.", self.connector_name, self.connector_text, self.add_connector_btn)
+        self.import_connectors_btn = button("Import")
+        g.row(
+            "Import from other apps", "Takes over connectors set up in Claude, Claude Code, Codex, Gemini, Antigravity or Cursor.",
+            self.import_connectors_btn,
+        )  # fmt: skip
+        col.addWidget(g)
+        self.connector_note = note("")
+        col.addWidget(self.connector_note)
+        col.addWidget(note("Keys that a connector needs are stored unencrypted in .skyhover in your user folder."))
+        col.addStretch()
+
+    def _phone(self) -> None:
+        col = self._page("Phone")
+        g = Group()
+        self.phone_switch = Switch(name="Phone control")
+        g.row(
+            "Phone control",
+            "See this PC's screen, ask for things, answer questions and stop a job from your phone. It works over your own "
+            "Tailscale network, which is free for personal use, and never over the open internet.",
+            self.phone_switch,
+        )
+        self.phone_touch_switch = Switch(name="Let phones use the mouse and keyboard")
+        self.phone_touch_row = g.row(
+            "Let phones use the mouse and keyboard",
+            "A touch pauses the job, and you hand it back when you're done.",
+            self.phone_touch_switch,
+        )
+        self.add_phone_btn = button("Add a phone")
+        self.phone_add_row = g.row("Add a phone", "Install Tailscale on the phone too, with the same sign-in.", self.add_phone_btn)
+        col.addWidget(g)
+        line = QHBoxLayout()
+        line.setContentsMargins(4, 0, 0, 0)
+        self.phone_status = note("")
+        self.phone_link_btn = button("Try again")
+        self.phone_link_btn.setVisible(False)
+        line.addWidget(self.phone_status, 1)
+        line.addWidget(self.phone_link_btn)
+        col.addLayout(line)
+        self.phone_code_box = QFrame()
+        self.phone_code_box.setObjectName("group")
+        row = QHBoxLayout(self.phone_code_box)
+        row.setContentsMargins(16, 16, 16, 16)
+        row.setSpacing(18)
+        self.phone_code = QLabel()
+        self.phone_code.setFixedSize(232, 232)
+        self.phone_code.setAccessibleName("Code to scan with the phone's camera")
+        row.addWidget(self.phone_code)
+        row.addWidget(note(
+            "Scan this with your phone's camera and open the page.\n\nThen say yes here on the PC, if both show the same number.\n\n"
+            "The code works once, for 3 minutes."
+        ), 1)  # fmt: skip
+        self.phone_code_box.setVisible(False)
+        col.addWidget(self.phone_code_box)
+        self.phones_group = QFrame()
+        self.phones_group.setObjectName("group")
+        self.phones_box = QVBoxLayout(self.phones_group)
+        self.phones_box.setContentsMargins(16, 3, 16, 3)
+        self.phones_box.setSpacing(0)
+        col.addWidget(self.phones_group)
+        col.addWidget(self._heading("Safety"))
+        g = Group()
+        self.new_app_combo = Combo("Ask before a job uses another program", 220)
+        for label, value in (("For jobs from a phone", "phone"), ("Always", "always"), ("Never", "never")):
+            self.new_app_combo.addItem(label, value)
+        g.row(
+            "Ask before a job uses another program",
+            "Once for each program and job. Programs that hold passwords are always asked about.",
+            self.new_app_combo,
+        )
+        col.addWidget(g)
+        col.addWidget(note(
+            "The PC has to stay on and unlocked, so SkyHover keeps it from going to sleep while this is on. Password programs are "
+            "covered in the picture. Tailscale lists this PC's name in a public register of secure addresses; rename the PC in "
+            "Tailscale first if its name is private."
+        ))  # fmt: skip
         col.addStretch()
 
     def _privacy(self) -> None:
@@ -416,6 +542,18 @@ class SettingsWindow(QWidget):
         self.view_memory_btn = button("View")
         self.clear_memory_btn = button("Clear")
         self.memory_row = g.row("Saved notes", "", self.view_memory_btn, self.clear_memory_btn)
+        col.addWidget(g)
+        g = Group()
+        self.back_switch = Switch(name="Keep a way back")
+        g.row(
+            "Keep a way back",
+            "Notes where your files are before a job, and copies the document you have open, so you can say \u201cundo\u201d. Kept on this "
+            "PC for up to 7 days.",
+            self.back_switch,
+        )
+        self.undo_btn = button("Undo last job")
+        self.clear_undo_btn = button("Clear")
+        g.row("Earlier versions", "", self.undo_btn, self.clear_undo_btn)
         col.addWidget(g)
         g = Group()
         self.cache_switch = Switch(name="Screen cache")
@@ -437,7 +575,10 @@ class SettingsWindow(QWidget):
 
     def _workflows(self) -> None:
         col = self._page("Workflows", scroll=False)
-        col.addWidget(note("A workflow replays saved steps without using a model.", 14))
+        col.addWidget(note(
+            "A workflow replays saved steps without using a model. Show SkyHover a task once, or save one it has just done. Passwords, "
+            "private windows and pictures are never kept.", 14
+        ))
         self.wf_list = QListWidget()
         self.wf_list.setObjectName("items")
         self.wf_list.setFont(font(14.5))
@@ -445,12 +586,25 @@ class SettingsWindow(QWidget):
         col.addWidget(self.wf_list, 1)
         self.wf_empty = note("Nothing saved yet. Run a task, then choose Save last task here or type /save and a name.", 14)
         col.addWidget(self.wf_empty)
+        self.wf_steps = QPlainTextEdit()
+        self.wf_steps.setFont(font(13.5))
+        self.wf_steps.setAccessibleName("Steps of the selected workflow, one on each line")
+        self.wf_steps.setFixedHeight(170)
+        self.wf_steps.setVisible(False)
+        col.addWidget(self.wf_steps)
+        self.wf_note = note("")
+        col.addWidget(self.wf_note)
         row = QHBoxLayout()
         self.run_wf_btn = button("Run", "go")
+        self.teach_btn = button("Show it a task…")
         self.save_wf_btn = button("Save last task…")
+        self.save_steps_btn = button("Save steps")
+        self.save_steps_btn.setEnabled(False)
         self.del_wf_btn = button("Delete")
         row.addWidget(self.run_wf_btn)
+        row.addWidget(self.teach_btn)
         row.addWidget(self.save_wf_btn)
+        row.addWidget(self.save_steps_btn)
         row.addStretch()
         row.addWidget(self.del_wf_btn)
         col.addLayout(row)

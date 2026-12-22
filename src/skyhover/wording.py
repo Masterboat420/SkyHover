@@ -8,6 +8,8 @@ from freefall.commands import Command
 
 _EN_FR: dict[str, tuple[str, str]] = {
     "done": ("Done.", "C'est fait."),
+    "done_checked": ("Done, and I checked it.", "C'est fait, et j'ai vérifié."),
+    "unchecked": ("I did the steps, but I can't tell from here whether it worked.", "J'ai fait les étapes, mais je ne peux pas voir d'ici si ça a marché."),
     "stopped": ("Stopped.", "Arrêté."),
     "yes_no": ("Say yes or no.", "Dis oui ou non."),
     "unclear": ("Sorry, was that a yes or a no?", "Pardon, c'est oui ou non ?"),
@@ -26,6 +28,12 @@ _EN_FR: dict[str, tuple[str, str]] = {
     "guide_off": ("Voice guidance is off.", "Le guidage vocal est désactivé."),
     "welcome": ("Welcome to SkyHover. To use it by voice, without seeing the screen, press F2.",
                 "Bienvenue dans SkyHover. Pour l'utiliser par la voix, sans voir l'écran, appuie sur F2."),
+    "watching": ("I'm watching. Do it the way you always do, and say done at the end.", "Je regarde. Fais-le comme d'habitude, et dis fini à la fin."),
+    "need_mouse": ("The rest of this needs the mouse and keyboard. Is now a good time?", "Pour la suite, il me faut la souris et le clavier. C'est un bon moment ?"),
+    "use_tool": ("May I use {what}?", "Est-ce que je peux utiliser {what} ?"),
+    "use_app": ("May I use {app} for this job?", "Est-ce que je peux utiliser {app} pour ça ?"),
+    "you_have_it": ("You have control. Tell me to carry on when you're done.", "Tu as la main. Dis-moi de continuer quand tu as fini."),
+    "carrying_on": ("Carrying on.", "Je continue."),
     "sample": ("Hello, I'm the voice of SkyHover. Which file should I open?", "Bonjour, je suis la voix de SkyHover. Quel fichier dois-je ouvrir ?"),
 }  # fmt: skip
 

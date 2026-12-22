@@ -110,6 +110,62 @@ def _speech() -> str:
     return "speech model loaded"
 
 
+def _warm_voice() -> str:
+    from . import warm_voice
+
+    for model in ("english", "french"):
+        if "@FOLDER@" not in (Path(warm_voice.__file__).resolve().parent / "warm" / f"{model}.yaml").read_text(encoding="utf-8"):
+            raise RuntimeError(f"settings for {model} are missing")
+    if not warm_voice.installed("en"):
+        return "not downloaded yet"
+    voice = warm_voice.WarmVoice("en")
+    try:
+        if len(voice.speak("Ready.", "anna")) < 2000:
+            raise RuntimeError("it made no sound")
+    finally:
+        voice.close()
+    return "warm voice works"
+
+
+def _phone_page() -> str:
+    import urllib.request
+
+    from .remote import PhoneServer
+    from .remote.devices import Devices
+    from .remote.server import FILES
+
+    server = PhoneServer(Devices(None), on_command=lambda *a: None, on_pair=lambda *a: None)
+    port = server.start()
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        for path in FILES:
+            if len(opener.open(f"http://127.0.0.1:{port}{path}", timeout=10).read()) < 50:
+                raise RuntimeError(f"{path} is empty")
+    finally:
+        server.stop()
+    from .phone import qr_pixmap  # noqa: F401
+    from .remote.sound import Loopback  # noqa: F401
+
+    return "page, code and sound are there"
+
+
+def _connectors() -> str:
+    from mcp import ClientSession  # noqa: F401
+    from mcp.client.stdio import stdio_client  # noqa: F401
+    from mcp.client.streamable_http import streamablehttp_client  # noqa: F401
+
+    return "can be used"
+
+
+def _screen_readers() -> str:
+    from .screenreader import _kinds
+
+    names = [kind.name for kind in _kinds()]
+    if "NVDA" not in names:
+        raise RuntimeError("the part for NVDA is missing")
+    return ", ".join(names) + " supported"
+
+
 def _natural_voice() -> str:
     from . import natural_voice
 
@@ -208,6 +264,10 @@ CHECKS: tuple[tuple[str, Callable[[], str]], ...] = (
     ("microphones", _microphone),
     ("spoken answers", _voice_out),
     ("natural voice", _natural_voice),
+    ("warm voice", _warm_voice),
+    ("phone page", _phone_page),
+    ("connectors", _connectors),
+    ("screen readers", _screen_readers),
     ("controlling the PC", _input),
     ("installed apps", _apps),
     ("Fusion scripts", _fusion),

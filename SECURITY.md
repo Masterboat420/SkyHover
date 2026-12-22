@@ -4,7 +4,7 @@
 
 Please don't open a public issue for a security problem. Use **Security > Report a vulnerability** in this repository. If that button isn't there, open an issue that only asks for a private way to reach the maintainer, without any details.
 
-Never include your `keys.json`, `skyhover.log`, `memory.json`, `job.json` or screenshots with private information in a report or an issue.
+Never include your `keys.json`, `connectors.json`, `phones.json`, `skyhover.log`, `memory.json`, `job.json` or screenshots with private information in a report or an issue.
 
 Only the latest version gets fixes. This is a personal project, so replies can take a while.
 
@@ -14,5 +14,7 @@ Only the latest version gets fixes. This is a personal project, so replies can t
 - Text on screen can try to give the model instructions. Confirmation prompts and the stop key lower that risk but don't remove it. Turning off **Ask before risky steps** removes the main protection.
 - Screenshots are not redacted. Whatever is visible can reach the AI service you picked.
 - The check on Autodesk Fusion scripts is a safeguard, not a sandbox.
-- API keys are stored as plain text in `%USERPROFILE%\.skyhover\keys.json`.
+- API keys are stored as plain text in `%USERPROFILE%\.skyhover\keys.json`, and keys for connectors in `connectors.json`.
+- **Phone control** is off by default. Its page listens on the PC itself only and is meant to be reached through Tailscale Serve. Every phone is paired with a code that works once and is confirmed at the PC, and only a hash of its key is stored. A phone with touch switched on can do whatever you can, so remove a lost one in **Settings > Phone**. Never put the page behind Tailscale Funnel or another public address.
+- **Connectors** are programs by others that run with your rights. Add only ones you trust.
 - Only run a `SkyHover.exe` from this repository's Releases page, or one you built yourself.

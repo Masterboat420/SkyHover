@@ -31,6 +31,7 @@ class Workflow:
     app: str = ""
     hotkey: str = ""
     created_at: str = ""
+    taught: bool = False  # shown by the user: a model may finish it when a step no longer fits
 
 
 def missing_params(wf: Workflow, params: dict[str, str] | None = None) -> list[str]:
@@ -102,6 +103,7 @@ class WorkflowStore:
                     app=str(item.get("app") or ""),
                     hotkey=str(item.get("hotkey") or ""),
                     created_at=str(item.get("created_at") or ""),
+                    taught=item.get("taught") is True,
                 )
             )
         return out
@@ -122,6 +124,7 @@ class WorkflowStore:
         mode: str = "drive",
         app: str = "",
         hotkey: str = "",
+        taught: bool = False,
     ) -> Workflow:
         clean_name = " ".join(name.strip().split())
         if not clean_name:
@@ -140,6 +143,7 @@ class WorkflowStore:
             mode=mode,
             app=app.strip(),
             hotkey=hotkey.strip(),
+            taught=taught,
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         raw[clean_name] = {k: v for k, v in asdict(wf).items() if k != "name"}

@@ -53,7 +53,8 @@ def is_follow_up(text: str) -> bool:
 
 _UNSURE_RE = re.compile(
     r"\b(?:did you mean|do you mean|you mean|did you say|not sure|unsure|unclear|don't understand|do not understand|"
-    r"didn't catch|did not catch|which|what do you|could you (?:say|repeat|clarify)|misheard|"
+    r"didn't catch|did not catch|which|what do you|could you (?:say|repeat|clarify)|misheard|i heard|(?:don't|do not|can't) (?:know|tell) what (?:that|it|this|you|['\u2018\u201c\"])|"
+    r"j'ai entendu|(?:ne )?sais pas ce que|"
     r"veux-tu dire|voulez-vous dire|tu veux dire|vous voulez dire|pas sûre?|pas compris|comprends pas|lequel|laquelle|lesquels|quel(?:le)?s?|"
     r"peux-tu (?:répéter|préciser))\b",
     re.I,

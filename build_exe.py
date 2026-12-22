@@ -37,7 +37,13 @@ def build() -> int:
         "--add-data",
         f"{PNG};assets",
         "--add-data",
+        f"{ASSETS / 'nvda'};assets/nvda",
+        "--add-data",
         f"{ROOT / 'src' / 'skyhover' / 'fusion'};skyhover/fusion",
+        "--add-data",
+        f"{ROOT / 'src' / 'skyhover' / 'warm'};skyhover/warm",
+        "--add-data",
+        f"{ROOT / 'src' / 'skyhover' / 'remote' / 'page'};skyhover/remote/page",
         "--collect-all",
         "sounddevice",
         "--collect-all",
@@ -65,6 +71,10 @@ def build() -> int:
         "skyhover.providers",
         "skyhover.selftest",
         "skyhover.providers.antigravity",
+        "uvicorn.loops.asyncio",
+        "uvicorn.protocols.http.h11_impl",
+        "uvicorn.protocols.websockets.websockets_sansio_impl",
+        "uvicorn.lifespan.off",
         "skyhover.providers.claude_code",
         "freefall.providers.openai_compatible",
         "freefall.providers.gemini",
@@ -79,6 +89,9 @@ def build() -> int:
         "freefall.capture.displays_win",
         "comtypes.stream",
         "win32clipboard",
+        "win32job",
+        "mcp.client.stdio",
+        "mcp.client.streamable_http",
         "win32con",
         "win32com.client",
         "pythoncom",
@@ -112,6 +125,14 @@ def build() -> int:
     ]
     for mod in excludes:
         args.extend(["--exclude-module", mod])
+
+    # Windows' description of its controls is turned into Python code on first use. A packaged app
+    # cannot do that, so it is done here and packed along.
+    made = subprocess.run([sys.executable, "-c", "import comtypes.client as c; c.GetModule('UIAutomationCore.dll')"], cwd=str(ROOT))
+    if made.returncode != 0:
+        print("Windows UI Automation could not be prepared", file=sys.stderr)
+        return made.returncode
+    args.extend(["--collect-submodules", "comtypes.gen"])
 
     args.append(str(ENTRYPOINT))
     print("Running:", " ".join(args))

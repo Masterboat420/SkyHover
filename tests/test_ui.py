@@ -349,7 +349,7 @@ def test_a_big_fusion_job_offers_to_connect_first(ui, monkeypatch, answer):
     monkeypatch.setattr(fusion, "connected", lambda: False)
     monkeypatch.setattr(fusion, "installed", lambda: bool(installs))
     monkeypatch.setattr(fusion, "install", lambda: installs.append(1))
-    monkeypatch.setattr(ui.engine, "submit_task", asked.append)
+    monkeypatch.setattr(ui.engine, "submit_task", lambda text, **how: asked.append(text))
     ui.settings.mode = "drive"
     ui.submit("zoom out in fusion")
     assert asked == ["zoom out in fusion"], "small requests are not interrupted"

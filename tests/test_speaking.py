@@ -231,14 +231,14 @@ def test_voice_guidance_speaks_everything(app, talk):  # noqa: F811
     talk.ask("please press the button", 'task add "Find it"\ntask add "Press it"\ntask activate 1\nmove 1 1\n', "task done 1\n", "move 2 2\ntask done 2\ndone\n")
     _settled(app, talk)
     assert "THE USER CANNOT SEE THE SCREEN" in talk.model.prompts[0]
-    assert talk.heard[0] == "<heard>" and talk.heard[-1] == "Done." and "Step 2 of 2: Press it." in talk.heard
+    assert talk.heard[0] == "<heard>" and talk.heard[-1] == "Done, and I checked it." and "Step 2 of 2: Press it." in talk.heard
     talk.heard.clear()
     talk.ask("ferme cette fenêtre s'il te plaît", "press ctrl+w\ndone\n")
     _until(app, lambda: talk.island.confirming and not talk.speaker.busy)
     assert talk.heard[1].startswith("Est-ce que je peux appuyer sur Contrôle double vé ?")
     talk._on_vad_transcript("oui")
     _settled(app, talk)
-    assert talk.heard[-1] == "C'est fait."
+    assert talk.heard[-1] == "C'est fait, et j'ai vérifié."
 
 
 def test_long_waits_are_told(ui, monkeypatch):  # noqa: F811

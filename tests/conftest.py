@@ -16,12 +16,23 @@ def _stay_silent(monkeypatch):
     """Tests never make a sound. What would be heard is kept in LocalSpeaker.heard."""
     heard = []
     monkeypatch.setattr(LocalSpeaker, "heard", heard, raising=False)
+    monkeypatch.setattr("skyhover.screenreader._kinds", lambda: [])
     monkeypatch.setattr(LocalSpeaker, "_say", lambda self, text, lang, turn: heard.append(text))
     monkeypatch.setattr(LocalSpeaker, "_tone", staticmethod(lambda kind: heard.append(f"<{kind}>")))
 
 
 @pytest.fixture(autouse=True)
 def _no_real_apps(monkeypatch):
-    """What is installed on this PC must not change a result."""
+    """What is installed or open on this PC must not change a result."""
+    monkeypatch.setattr(engine_mod, "_front_app", lambda exclude: ("", ""))
+    monkeypatch.setattr(engine_mod, "open_names", lambda exclude: [])
     monkeypatch.setattr(engine_mod, "installed", InstalledApps())
     monkeypatch.setattr(InstalledApps, "_read", staticmethod(lambda: []))
+
+
+@pytest.fixture(autouse=True)
+def _leave_the_users_files_alone(monkeypatch):
+    """No test lists or copies what is in the user's own folders."""
+    import skyhover.undo as undo
+
+    monkeypatch.setattr(undo.SafetyNet.__init__, "__kwdefaults__", {"folders": lambda: [], "documents": lambda: []})

@@ -9,9 +9,11 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 import numpy as np
+
+from .screenreader import ScreenReader
 
 SAMPLE_RATE = 16_000
 
@@ -760,7 +762,10 @@ class LocalSpeaker:
     IDLE_S = 600.0  # then the voice model leaves memory
 
     def __init__(self, on_speaking_changed: Callable[[bool], None] | None = None) -> None:
-        self.voice = "F1"  # or "windows"
+        self.voice = "anna"  # for English, or "windows"; see config.voice_name
+        self.voice_french = "estelle"
+        self.on_missing: Callable[[str], None] | None = None  # a chosen voice is not on this PC yet
+        self._warm: dict = {}
         self.speed = 1.05
         self.language = "en"  # used when a text does not show its own
         self.last_text = ""
@@ -772,6 +777,8 @@ class LocalSpeaker:
         self._waiting = 0
         self._natural = None
         self._sapi = None
+        self.reader = ScreenReader()
+        self.use_reader = True  # speak through a running screen reader instead of beside it
         self._on_speaking_changed = on_speaking_changed
 
     def set_speaking_callback(self, cb: Callable[[bool], None] | None) -> None:
@@ -809,6 +816,8 @@ class LocalSpeaker:
             self._turn += 1
             was, self.busy = self.busy, False
         if was:
+            if self.use_reader:
+                self.reader.cancel()
             self._notify(False)
 
     def shutdown(self) -> None:
@@ -829,8 +838,10 @@ class LocalSpeaker:
                 item = self._queue.get(timeout=self.IDLE_S)
             except queue.Empty:
                 self._natural = None
+                self._drop_warm()
                 continue
             if item is None:
+                self._drop_warm()
                 return
             turn, what, lang = item
             if turn == self._turn and not os.environ.get("SKYHOVER_MUTE"):  # set by automated checks
@@ -853,27 +864,51 @@ class LocalSpeaker:
     def _say(self, text: str, lang: str, turn: int) -> None:
         from . import natural_voice
 
+        if self.use_reader and self.reader.speak(text, lambda: turn != self._turn):
+            return
         lang = lang or natural_voice.language(text, self.language)
-        if self.voice != "windows" and natural_voice.installed():
+        for model, voice, speed in self._models(lang):
             try:
-                self._say_naturally(text, lang, turn)
+                self._say_naturally(model, voice, speed, text, lang, turn)
                 return
             except Exception:
                 self._natural = None
+                self._drop_warm()
         self._say_with_windows(text, lang, turn)
 
-    def _say_naturally(self, text: str, lang: str, turn: int) -> None:
+    def _drop_warm(self) -> None:
+        warm, self._warm = self._warm, {}
+        for model in warm.values():
+            model.close()
+
+    def _models(self, lang: str) -> Iterator[tuple]:
+        """(model, voice, speed) for this language: the chosen one, then what else is on this PC."""
+        from . import natural_voice, warm_voice
+
+        wanted = self.voice_french if lang == "fr" else self.voice
+        if wanted == "windows":
+            return
+        if wanted in warm_voice.VOICES:
+            if warm_voice.installed(lang):
+                if lang not in self._warm:
+                    self._warm[lang] = warm_voice.WarmVoice(lang)
+                yield self._warm[lang], wanted, self.speed / 1.05  # its own pace is what is called normal
+            elif self.on_missing is not None:
+                self.on_missing(lang)
+        if natural_voice.installed():
+            if self._natural is None:
+                self._natural = natural_voice.NaturalVoice()
+            yield self._natural, wanted if wanted in natural_voice.VOICES else "F1", self.speed
+
+    def _say_naturally(self, model, voice: str, speed: float, text: str, lang: str, turn: int) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         import sounddevice as sd
 
         from . import natural_voice
 
-        if self._natural is None:
-            self._natural = natural_voice.NaturalVoice()
-        model, voice = self._natural, self.voice if self.voice in natural_voice.VOICES else "F1"
         with ThreadPoolExecutor(1, "skyhover-tts-next") as ahead:
-            jobs = [ahead.submit(model.speak, part, voice, speed=self.speed, lang=lang) for part in natural_voice.sentences(text)]
+            jobs = [ahead.submit(model.speak, part, voice, speed=speed, lang=lang) for part in natural_voice.sentences(text)]
             with sd.OutputStream(samplerate=model.rate, channels=1, dtype="int16", latency="high") as out:
                 block = model.rate // 20
                 for job in jobs:
@@ -890,6 +925,41 @@ class LocalSpeaker:
                         job.cancel()
                     out.abort()
 
+    def make(self, text: str, lang: str = "") -> Iterator[tuple[np.ndarray, int]]:
+        """The same voice without playing it here: (float samples, rate) for each sentence."""
+        from . import natural_voice
+
+        text = " ".join((text or "").split())
+        lang = lang or natural_voice.language(text, self.language)
+        for model, voice, speed in self._models(lang):
+            for part in natural_voice.sentences(text):
+                samples = model.speak(part, voice, speed=speed, lang=lang)
+                yield np.concatenate([samples, np.zeros(model.rate // 8, np.int16)]).astype(np.float32) / 32768, model.rate
+            return
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        try:
+            sapi, stream = win32com.client.Dispatch("SAPI.SpVoice"), win32com.client.Dispatch("SAPI.SpMemoryStream")
+            stream.Format.Type = 22  # 22 kHz, 16 bit, mono
+            sapi.AudioOutputStream = stream
+            self._pick_windows_voice(sapi, lang)
+            sapi.Speak(text)
+            yield np.frombuffer(bytes(stream.GetData()), np.int16).astype(np.float32) / 32768, 22050
+        finally:
+            del sapi, stream
+            pythoncom.CoUninitialize()
+
+    def _pick_windows_voice(self, sapi, lang: str) -> None:
+        wanted = ("40C", "C0C") if lang == "fr" else ("409", "809")
+        for code in wanted:
+            found = sapi.GetVoices(f"Language={code}")
+            if found.Count:
+                sapi.Voice = found.Item(0)
+                break
+        sapi.Rate = max(-10, min(10, round((self.speed - 1.0) * 10)))
+
     def _say_with_windows(self, text: str, lang: str, turn: int) -> None:
         import pythoncom
         import win32com.client
@@ -898,13 +968,7 @@ class LocalSpeaker:
             pythoncom.CoInitialize()
             self._sapi = win32com.client.Dispatch("SAPI.SpVoice")
         sapi = self._sapi
-        wanted = ("40C", "C0C") if lang == "fr" else ("409", "809")
-        for code in wanted:
-            found = sapi.GetVoices(f"Language={code}")
-            if found.Count:
-                sapi.Voice = found.Item(0)
-                break
-        sapi.Rate = max(-10, min(10, round((self.speed - 1.0) * 10)))
+        self._pick_windows_voice(sapi, lang)
         sapi.Speak(text, 1)  # returns at once
         while not sapi.WaitUntilDone(50):
             if turn != self._turn:

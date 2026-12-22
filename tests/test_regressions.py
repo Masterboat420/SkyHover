@@ -29,6 +29,7 @@ class _Run:
 
     def __init__(self, tmp_path: Path, *, mode: str = "drive", workflow: list[str] | None = None, hooks=False, **cfg):
         self.logs: list[tuple[str, str]] = []
+        cfg.setdefault("check_results", "never")  # its own tests are in test_checks.py
         self.finished: list[tuple[bool, list[str]]] = []
         self.states: list[tuple[str, str]] = []
         self.posted: list = []
@@ -246,18 +247,30 @@ def test_speech_model_revision_is_downloadable():
 
 
 @windows_only
-def test_injected_input_is_not_user_takeover():
+def test_only_the_agents_own_input_is_not_a_person(monkeypatch):
+    """Remote-control apps send software input too, and there a person is behind it."""
+    from freefall._win32 import OUR_TAG
     from freefall.act import interrupt_win as iw
+    from skyhover import compat
     from skyhover.compat import LLKHF_INJECTED, LLMHF_INJECTED, patch_input_hooks
+
+    monkeypatch.setattr(compat, "_ours_at", {})
 
     patch_input_hooks()
     patch_input_hooks()
     key = iw.KBDLLHOOKSTRUCT(vkCode=0x41, flags=LLKHF_INJECTED)
+    assert iw.key_event(iw.WM_KEYDOWN, key) == ("key_down", 0x41, False), "a phone or another PC"
+    key.dwExtraInfo = OUR_TAG
     assert iw.key_event(iw.WM_KEYDOWN, key) == ("key_down", 0x41, True)
-    key.flags = 0
+    key.dwExtraInfo = 0
+    assert iw.key_event(iw.WM_KEYDOWN, key) == ("key_down", 0x41, True), "a key remapper repeating our own key"
+    key.vkCode = 0x1B
+    assert iw.key_event(iw.WM_KEYDOWN, key) == ("key_down", 0x1B, False), "Esc from anywhere stops the agent"
+    key.vkCode, key.flags = 0x41, 0
     assert iw.key_event(iw.WM_KEYDOWN, key) == ("key_down", 0x41, False)
     assert iw.key_event(iw.WM_KEYUP, key) is None
-    assert iw.mouse_event(iw.WM_LBUTTONDOWN, iw.MSLLHOOKSTRUCT(flags=LLMHF_INJECTED)) == ("mouse_down", True)
+    assert iw.mouse_event(iw.WM_LBUTTONDOWN, iw.MSLLHOOKSTRUCT(flags=LLMHF_INJECTED)) == ("mouse_down", False)
+    assert iw.mouse_event(iw.WM_LBUTTONDOWN, iw.MSLLHOOKSTRUCT(flags=LLMHF_INJECTED, dwExtraInfo=OUR_TAG)) == ("mouse_down", True)
     assert iw.mouse_event(iw.WM_LBUTTONDOWN, iw.MSLLHOOKSTRUCT(flags=0)) == ("mouse_down", False)
 
 

@@ -11,6 +11,7 @@ import dataclasses
 import importlib.metadata
 import importlib.util
 import sys
+import time
 
 LLKHF_INJECTED = 0x10
 LLMHF_INJECTED = 0x01
@@ -18,10 +19,29 @@ LLMHF_INJECTED = 0x01
 _DEAD_PARAKEET_REVISION = "36f28a2de19134f6ff12d6fe9da639041b92ae7f"
 
 
+ECHO_S = 0.25  # how soon after our own event another program may repeat it
+
+_ours_at: dict[str, float] = {}
+
+
+def _is_ours(what: str, tagged: bool, injected: bool, escape: bool = False) -> bool:
+    """Whether an input event comes from the agent rather than from a person.
+
+    Input from other software is a person too: that is how remote-control apps click. The
+    exception is a key remapper or mouse tool that repeats the agent's own event without its
+    mark, right after it. Esc always counts as a person, because it stops the agent.
+    """
+    if tagged:
+        _ours_at[what] = time.monotonic()
+        return True
+    return injected and not escape and time.monotonic() - _ours_at.get(what, float("-inf")) < ECHO_S
+
+
 def patch_input_hooks() -> None:
-    """Treat software-injected input as ours, so the agent never 'takes over' from itself."""
+    """Tell the agent's own input from a person's, also when that person is on another device."""
     if sys.platform != "win32":
         return
+    from freefall._win32 import OUR_TAG
     from freefall.act import interrupt_win
 
     if getattr(interrupt_win, "_skyhover_patched", False):
@@ -33,15 +53,17 @@ def patch_input_hooks() -> None:
         parsed = base_key_event(wparam, info)
         if parsed is None:
             return None
-        kind, keycode, tagged = parsed
-        return kind, keycode, tagged or bool(int(info.flags) & LLKHF_INJECTED)
+        kind, keycode, _tagged = parsed  # some versions of Freefall count all software input as ours
+        tagged = int(info.dwExtraInfo) == OUR_TAG
+        return kind, keycode, _is_ours("key", tagged, bool(int(info.flags) & LLKHF_INJECTED), keycode == 0x1B)
 
     def mouse_event(wparam, info):
         parsed = base_mouse_event(wparam, info)
         if parsed is None:
             return None
-        kind, tagged = parsed
-        return kind, tagged or bool(int(info.flags) & LLMHF_INJECTED)
+        kind, _tagged = parsed
+        tagged = int(info.dwExtraInfo) == OUR_TAG
+        return kind, _is_ours("mouse", tagged, bool(int(info.flags) & LLMHF_INJECTED))
 
     interrupt_win.key_event = key_event
     interrupt_win.mouse_event = mouse_event

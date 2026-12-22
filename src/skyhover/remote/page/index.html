@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0a1016">
+<title>SkyHover</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<main id="pair" class="card-page" hidden>
+  <img src="/icon.png" alt="" width="84" height="84">
+  <h1>SkyHover</h1>
+  <p id="pair-text" role="status"></p>
+  <p id="pair-number" class="number" hidden></p>
+  <button id="pair-go" class="go" hidden>Connect this phone</button>
+</main>
+
+<main id="app" hidden>
+  <section id="stage" aria-label="Your PC's screen">
+    <div id="sheet"><canvas id="screen" width="16" height="9"></canvas>
+      <div id="pointer" hidden><svg viewBox="0 0 16 22" width="16" height="22"><path d="M1 1v16l4-3.600 2.700 6.300 2.900-1.200L8 12.300l5.600-.3z" fill="#fff" stroke="#111" stroke-width="1.400" stroke-linejoin="round"/></svg></div></div>
+    <div id="ring" hidden></div>
+  </section>
+  <button id="fit" class="round" aria-label="Show the whole screen" hidden>
+    <svg viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
+
+  <div id="dock">
+    <div id="log" class="card" hidden>
+      <div id="options">
+        <button id="monitor" class="chip" hidden></button>
+        <button id="quality" class="chip"></button>
+        <button id="way" class="chip"></button>
+        <button id="ears" class="chip" hidden></button>
+        <button id="tongue" class="chip" hidden></button>
+        <button id="hide" class="chip" aria-label="Close">✕</button>
+      </div>
+      <div id="chat" role="log"></div>
+    </div>
+
+    <div id="question" class="card" role="alertdialog" aria-labelledby="question-title" hidden>
+      <strong id="question-title"></strong>
+      <p id="question-text"></p>
+      <small id="question-reason"></small>
+      <div class="two"><button id="no"></button><button id="yes" class="go"></button></div>
+    </div>
+
+    <button id="toast" role="status" hidden></button>
+
+    <div id="keys" hidden>
+      <button data-mod="ctrl">Ctrl</button><button data-mod="shift">Shift</button><button data-mod="alt">Alt</button><button data-key="win">Win</button>
+      <button data-key="esc">Esc</button><button data-key="tab">Tab</button><button data-key="enter">Enter</button><button data-key="backspace" aria-label="Backspace">⌫</button>
+      <button data-key="delete">Del</button><button data-key="left" aria-label="Left">←</button><button data-key="up" aria-label="Up">↑</button>
+      <button data-key="down" aria-label="Down">↓</button><button data-key="right" aria-label="Right">→</button>
+      <button data-key="c" data-with="ctrl">Copy</button><button data-key="v" data-with="ctrl">Paste</button><button data-key="z" data-with="ctrl">Undo</button>
+      <button data-key="tab" data-with="alt">Switch</button><button data-key="f4" data-with="alt" data-sure="1">Close</button>
+    </div>
+
+    <form id="ask" autocomplete="off" hidden>
+      <input id="words" enterkeyhint="send" placeholder="What should I do?" aria-label="Your request" maxlength="4000">
+      <button id="send" class="round go" aria-label="Send">
+        <svg viewBox="0 0 24 24"><path d="M12 20V5M5.500 11.500L12 5l6.500 6.500"/></svg></button>
+    </form>
+
+    <div id="job" hidden>
+      <span id="job-text"></span><span id="job-time"></span><button id="resume" class="go" hidden>Carry on</button>
+      <div id="bar"><i></i></div>
+    </div>
+
+    <div id="pill" role="toolbar" aria-label="SkyHover">
+      <button id="small" class="round logo" aria-label="Hide the buttons"><img src="/icon.png" alt="" width="30" height="30"></button>
+      <button id="control" class="round" aria-pressed="false" aria-label="Control the mouse and keyboard">
+        <svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 1.6L10 19z"/></svg></button>
+      <button id="type" class="round" aria-label="Type on the PC" hidden>
+        <svg viewBox="0 0 24 24"><path d="M3 6h18v12H3zM6 9.5h.01M10 9.5h.01M14 9.5h.01M18 9.5h.01M6 14.500h.01M9 14.500h6M18 14.500h.01"/></svg></button>
+      <button id="write" class="round" aria-label="Write a request">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16v11H11l-4.500 4V16H4z"/></svg></button>
+      <button id="mic" class="round" aria-label="Speak">
+        <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM6 11a6 6 0 0 0 12 0M12 17v4"/></svg></button>
+      <button id="hear" class="round" aria-pressed="false" aria-label="Play the PC's sound here">
+        <svg viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4 4 0 0 1 0 6M18 6.500a7.500 7.500 0 0 1 0 11"/></svg></button>
+      <button id="open-log" class="round" aria-expanded="false" aria-label="Show what was said, and picture options">
+        <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg><b id="dot" hidden></b></button>
+      <button id="stop" class="round stop" aria-label="Stop the job" hidden><i></i></button>
+    </div>
+  </div>
+  <textarea id="catch" aria-label="Typed on the PC" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+</main>
+
+<p id="offline" role="status" hidden></p>
+<script src="/app.js" type="module"></script>
+</body>
+</html>

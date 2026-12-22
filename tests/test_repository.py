@@ -10,7 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_FILE = re.compile(
     r"(^|/)(\.skyhover|\.freefall|logs|voices|models|datasets|training|dist|build)/"
-    r"|(^|/)(keys|settings|memory|workflows|job)\.json$|(^|/)\.env"
+    r"|(^|/)(keys|settings|memory|workflows|job|connectors|phones)\.json$|(^|/)\.env"
     r"|\.(log|jsonl|wav|mp3|m4a|flac|ogg|mp4|mkv|onnx|gguf|safetensors|pt|pem|key|exe|zip)$",
     re.I,
 )

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skyhover"
-version = "0.1.0"
+version = "0.2.0"
 description = "Model-agnostic Windows desktop voice-and-screen agent with Claude Code CLI, Antigravity CLI, ChatGPT/Codex CLI, direct APIs, and local model support."
 readme = "README.md"
 license = "MIT"
@@ -23,6 +23,11 @@ dependencies = [
     "winrt-Windows.Graphics.Imaging>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Media.Ocr>=3.0; sys_platform == 'win32'",
     "winrt-Windows.Storage.Streams>=3.0; sys_platform == 'win32'",
+    "starlette>=1.0",
+    "uvicorn>=0.40",
+    "websockets>=14",
+    "segno>=1.6",
+    "mcp>=1.20",
     "freefall[voice,local-stt] @ git+https://github.com/walidboulanouar/freefall.git@v0.3.0",
 ]
 
@@ -37,6 +42,10 @@ skyhover = "skyhover.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"skyhover.remote" = ["page/*"]
+skyhover = ["warm/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

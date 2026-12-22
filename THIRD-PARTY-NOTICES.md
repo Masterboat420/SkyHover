@@ -9,6 +9,8 @@ SkyHover's own code is under the MIT License. It uses the work below, which keep
 | [Freefall](https://github.com/walidboulanouar/freefall), Copyright (c) 2026 Freefall contributors | MIT |
 | [Qt for Python (PySide6, Shiboken6)](https://doc.qt.io/qtforpython-6/) | LGPL-3.0 (also available under GPL) |
 | [Supertonic Python package](https://github.com/supertone-inc/supertonic), Copyright (c) 2025 Supertone Inc. The text preparation in `natural_voice.py` follows it. | MIT |
+| [NVDA Controller Client](https://github.com/nvaccess/nvda/tree/master/extras/controllerClient) by NV Access, an unchanged library that lets SkyHover speak through NVDA. Its licence is in `assets/nvda/license.txt`. | LGPL-2.1 |
+| [Segno](https://github.com/heuer/segno), [Starlette](https://github.com/encode/starlette), [Uvicorn](https://github.com/encode/uvicorn), [websockets](https://github.com/python-websockets/websockets) | BSD-3-Clause |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime), [onnx-asr](https://github.com/istupakov/onnx-asr), [python-sounddevice](https://github.com/spatialaudio/python-sounddevice), [mss](https://github.com/BoboTiG/python-mss), [comtypes](https://github.com/enthought/comtypes), [PyWinRT](https://github.com/pywinrt/pywinrt) | MIT |
 | [NumPy](https://github.com/numpy/numpy) | BSD-3-Clause and others |
 | [Pillow](https://github.com/python-pillow/Pillow) | MIT-CMU |
@@ -27,5 +29,8 @@ These are not in this repository. SkyHover downloads them to your PC.
 |---|---|
 | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA, [converted to ONNX](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) by istupakov | CC BY 4.0 |
 | [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) by Supertone | BigScience Open RAIL-M, which forbids some uses, such as deceiving or harming people |
+| [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) by Kyutai: the program is MIT, the [models](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning) are CC BY 4.0 | MIT, CC BY 4.0 |
+| Voices Anna and Vera: speakers p228 and p229 of the [VCTK corpus](https://datashare.ed.ac.uk/handle/10283/3443), University of Edinburgh | CC BY 4.0 |
+| Voice Estelle: recorded by [Kyutai](https://huggingface.co/kyutai/tts-voices) | CC0 |
 
-The interface was inspired by [Hover](https://github.com/markkashef/hover).
+The interface was inspired by Hover, by Mark Kashef.

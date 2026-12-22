@@ -5,7 +5,7 @@
 <h1 align="center">SkyHover</h1>
 
 <p align="center">
-  <strong>Model-agnostic Windows desktop voice &amp; screen agent.</strong><br/>
+  <strong>Tell your Windows PC what to do, by voice, by typing or from your phone. With the AI you choose.</strong><br/>
   Works with an API key, a local model, or the <strong>Claude Code</strong>, <strong>Google Antigravity</strong> or <strong>ChatGPT/Codex</strong> command-line app already set up on your PC.
 </p>
 
@@ -24,6 +24,9 @@
 3. Choose what powers it: a Google account, Claude Code if you already use it, an API key, or a model on your own PC.
 4. Choose **Practice first** to watch it plan without clicking anything, or let it use your PC.
 5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
+6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
+
+Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
 
 The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
 
@@ -42,11 +45,61 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 
 <img src="docs/images/working.png" width="840" alt="The island during a job: step 2 of 5, 'Write the email', 2 minutes 10 seconds so far, about 4 minutes left, three helper cards and a red stop button." />
 
+**Take over at any time.** Use the mouse or keyboard and the job waits. **Carry on** hands it back:
+
+<img src="docs/images/takeover.png" width="840" alt="The island while the job waits. It says 'You have control' and has a blue 'Carry on' button and a red stop button." />
+
+**Show it a task once,** and it can do it again:
+
+<img src="docs/images/watching.png" width="840" alt="The island while SkyHover is being shown a task. It says 'Watching: send the monthly report', 4 steps, with the buttons Cancel and Done." />
+
+**It checks its work, and you can undo it:**
+
+<img src="docs/images/undo.png" width="840" alt="The island after a job. It says 'Done, checked', with an Undo button." />
+
+**Connectors** do things directly in a program while you go on working. They are set up once and work with every model:
+
+<img src="docs/images/connectors.png" width="720" alt="The Connectors page in Settings, with Blender, Home Assistant and Notion ready to use, GitHub switched off, and a choice for each of when to ask first." />
+
 **Settings** are in plain words:
 
 <img src="docs/images/settings.png" width="720" alt="The Behaviour page in Settings: what SkyHover does, 'Ask before risky steps' switched on, how it reads the screen, which monitor it uses, and the keyboard shortcuts." />
 
 *The names and tasks in these pictures are made up.*
+
+## Use It From Your Phone
+
+See your PC's screen on your phone, talk to SkyHover, answer its questions, and take over with a touch.
+
+<img src="docs/images/phone.png" width="840" alt="The phone page on a foldable phone, open and closed. Open: the PC's screen fills the page, with the question 'Allow this step?' and a small row of buttons below it. Closed: the PC's screen across the phone, the hint 'Tap to click. Slide to scroll. Hold for a right click.' and the same small row of buttons." />
+
+1. Install [Tailscale](https://tailscale.com/download) on the PC and the phone, with the same sign-in. It is free for personal use and makes a private network of your own devices.
+2. In SkyHover, open **Settings > Phone** and switch on **Phone control**.
+3. Choose **Add a phone**, scan the code, and say yes on the PC if both show the same number.
+4. To tap and type from the phone as well, switch on **Let phones use the mouse and keyboard**.
+
+It is off until you switch it on, never open to the internet, and the PC always shows when a phone is watching. The PC has to stay on and unlocked. A phone that can control your PC is like a key to it, so lock your phone, and remove it in Settings if you lose it.
+
+## Connectors: What They Could Do
+
+A connector lets SkyHover work inside a program directly instead of clicking through it. That is faster, it leaves your mouse and keyboard free, and it works with whichever model you use. They follow the open [MCP](https://modelcontextprotocol.io) standard, so any MCP server can be added. Some to start with:
+
+| Connector | What you could ask | How it starts |
+|---|---|---|
+| [Files](https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem) | "Find the invoices from March and put them in one folder" | `npx -y @modelcontextprotocol/server-filesystem C:\path\to\folder` |
+| [Web browser (Playwright)](https://github.com/microsoft/playwright-mcp) | "Look up the opening hours of these five shops" | `npx @playwright/mcp@latest` |
+| [Chrome DevTools](https://github.com/ChromeDevTools/chrome-devtools-mcp) | "Why is this web page slow?" | `npx -y chrome-devtools-mcp@latest` |
+| [Notion](https://github.com/makenotion/notion-mcp-server) | "Add this to my meeting notes" | See its page; needs a Notion key |
+| [GitHub](https://github.com/github/github-mcp-server) | "Which issues are waiting for me?" | See its page; needs a GitHub key |
+| [Home Assistant](https://www.home-assistant.io/integrations/mcp_server) | "Turn off the lights downstairs" | The address of your Home Assistant, with a key |
+| [Blender](https://github.com/ahujasid/mcp-for-blender) | "Make the table two metres long and add four chairs" | `uvx blender-mcp`, and its add-on in Blender |
+| [Autodesk Fusion](https://help.autodesk.com/cloudhelp/ENU/Fusion-MCP/files/FMCP-OVERVIEW.htm) | "What are the dimensions of this part?" | See its page. SkyHover also has its own Fusion add-in |
+
+There are many more in the [MCP registry](https://registry.modelcontextprotocol.io).
+
+**To add one,** open **Settings > Connectors**, give it a name, and paste its address, its command, or the piece of settings (JSON) its maker shows. Already using some in Claude, Codex, Gemini, Antigravity or Cursor? Choose **Import**. Commands that start with `npx` need [Node.js](https://nodejs.org), and `uvx` needs [uv](https://docs.astral.sh/uv/).
+
+**Good to know:** these are made by others, and they have not each been tested with SkyHover. They run with your rights, so add only ones you trust, and give them only the folders and accounts they need. SkyHover asks before a connector changes something, unless you turn that off.
 
 ## Features
 
@@ -55,6 +108,13 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 - **The Island:** A small glass capsule that opens to take a request, shows progress, and asks before risky steps. It is blanked out in the model's screenshots, the agent's own clicks pass through it, and you can record your screen with it open.
 - **UIA Fast Path + Vision Fallback:** Reads native Windows UI Automation controls (~120–175 ms) to act without sending screenshot tokens whenever possible, falling back to vision automatically for canvas apps.
 - **Screen Cache (optional, off by default):** Keeps the text of the active window in RAM using the OCR built into Windows (CPU only, no VRAM), so the model can often skip the screenshot. It asks for one when text is not enough. Turn it on in **Settings > Memory and privacy**.
+- **Phone Control:** Your PC's screen, sound and SkyHover on your phone, over your own Tailscale network. Tap, scroll, zoom and type, by hand or by asking.
+- **Taking Over Is Safe:** Use the mouse or keyboard, at the PC or from a phone, and the job pauses. Choose **Carry on** and it looks at the screen again before it goes on.
+- **Checks Its Work:** After bigger jobs it compares the result with what you asked for before it says done. It also notices when its steps changed nothing.
+- **Undo:** Say "undo" to put moved and renamed files back, or to bring back the earlier version of the document you had open.
+- **Learns by Watching:** Say "watch me send the report", do it once, and it can repeat it without a model. If the screen has changed, a model finishes the job the same way. It notes names of buttons and what you type, never passwords, private windows or pictures.
+- **Connectors (MCP):** Add connectors once and use them with any model. They work without the mouse, so you can go on working meanwhile, and SkyHover asks before anything is changed. It can import the ones you have in Claude, Codex, Gemini, Antigravity or Cursor.
+- **Works With Screen Readers:** Speaks through NVDA or JAWS while one is running, on braille displays too. Ask "Where am I?", "What can I do here?" or "What changed?" for an instant answer.
 - **On-Device Voice Input (Parakeet V3):** Hands-free auto-VAD continuous mic (`Auto-Send`) or manual push-to-stop, transcribed 100% locally via ONNX Runtime. Automatically downloads on first launch (~660 MB, SHA-256 verified).
 - **Starts While You Talk:** Reads your words as you speak and prepares the request at each short pause, but holds every action until you finish. Only opening an app or scrolling may happen sooner.
 - **Opens Apps by the Name You Say:** Matches installed apps ("fusion three sixty" opens Autodesk Fusion). If nothing matches, the model looks for it on screen.
@@ -63,8 +123,9 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 - **Builds in Autodesk Fusion With Scripts:** Connect Fusion in **Settings > Models** and models can build with exact Python scripts instead of clicks. The add-in talks to SkyHover through files in your user folder, not the network. Scripts may use only the Fusion API and calculation modules. Saving, exporting or closing always asks first, and with **Ask before risky steps** on, so does every script. The check is a safeguard, not a perfect sandbox, so save your design first.
 - **Uses Buttons and Fields by Name:** Reads the controls of any program that exposes them to Windows, including menus and dialogs, and presses or fills them by name instead of position. Risky names such as "Delete" or "Send" ask first, and saved workflows keep working after a window moves. For small text and icons, the model can zoom in.
 - **Shows Progress on Long Jobs:** Time so far, the step it is on, and an estimate of the time left based on how long finished steps took. If the model goes silent, it says so, so you can tell thinking from stalling.
-- **Asks Out Loud, Hears Your Answer:** Questions are read by a natural voice that runs on your PC (English and French), and the microphone opens for a spoken yes, no or longer answer.
-- **Voice Guidance:** For using the PC without seeing the screen. Everything is spoken, results are described in words, and risky steps are always confirmed. Turn it on in **Settings > Voice**, with F2 on the first screen, or by saying "turn on voice guidance". Speech uses [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) (BigScience Open RAIL-M licence).
+- **Asks Out Loud, Hears Your Answer:** Questions are read by a warm voice that runs on your PC (English and French), and the microphone opens for a spoken yes, no or longer answer.
+- **Understands Names:** What you say is never rewritten. The model gets hints from your open windows, installed apps and names you add, and asks when a word makes no sense.
+- **Voice Guidance:** For using the PC without seeing the screen. Everything is spoken, results are described in words, and risky steps are always confirmed. Turn it on in **Settings > Voice**, with F2 on the first screen, or by saying "turn on voice guidance". No blind person has tested it yet, so feedback is very welcome.
 - **Safe by Default:** Supports `Dry-Run`, `Guide`, `Drive`, and `Background` modes, **Safety** (interactive confirmation card) vs **YOLO**, user-input takeover protection, and instant **`Esc × 2`** emergency stop.
 - **Reusable Workflows & Optional Persistent Memory:** Save any run as a 0-token parameterized workflow (`/save <name>`) and toggle persistent memory (`Mem: ON/OFF`) on demand.
 
@@ -108,6 +169,7 @@ Outputs `dist\SkyHover.exe` with the embedded icon and local speech runtime.
 | `Ctrl + Shift + Space` | Toggle Live Mic / Voice Input |
 | `Esc × 2` | Emergency Stop |
 | `Ctrl + Alt + 1..5` | Replay top 5 saved workflows |
+| `/watch <task>` | Show SkyHover how you do something |
 | `/save <name>` | Save last run as a 0-token workflow |
 | `/workflows` | Show saved workflows |
 | `/bg <prompt>` | Run a read-only background research sub-agent |
@@ -123,13 +185,17 @@ It never sees your password or sign-in token: signing in happens in each company
 
 ## Local Storage & Privacy
 
-SkyHover has no analytics or usage tracking. It connects to the AI service you picked, to Hugging Face to download the speech models, and to Google's installer if you choose to set up Antigravity. Your requests, and the screen text or screenshots needed to carry them out, go to the AI service you picked. Your voice is transcribed on your PC and the audio is not sent.
+SkyHover has no analytics or usage tracking. It connects to the AI service you picked, to Hugging Face and GitHub to download the speech and voice models, to Google's installer if you choose to set up Antigravity, and to the connectors you add. Your requests, and the screen text or screenshots needed to carry them out, go to the AI service you picked. Your voice is transcribed on your PC and the audio is not sent.
 
-All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
+All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `connectors.json`, `phones.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
 
 Password fields detected via Windows UI Automation are listed to the model as `[PASSWORD FIELD]`. Screenshots are not redacted, so anything visible on screen can reach the model you picked.
 
 The screen cache is never written to disk. Its text is sent to the model you picked only when you make a request. It skips password managers, private browser windows and windows with a detected password field; add more apps to skip in **Settings > Memory and privacy**. Other private text on screen can be read, so turn it off when that matters.
+
+**Phone control** sends the picture and sound of your PC to your paired phones, through your Tailscale network. Nothing is recorded, and password programs are covered in the picture. Other private things on screen can be seen. Turning it on puts the PC's Tailscale name in a public register of secure addresses. If you choose the phone's own speech service for its microphone, your voice may go to Google or Apple.
+
+**Undo** keeps copies of documents you had open during a job in `.skyhover\undo`, for up to 7 days. **Connectors** run on your PC with your rights, and their keys are stored as plain text in `connectors.json`. Both can be switched off in Settings.
 
 `skyhover.log` leaves out your requests, the agent's replies and the text it types, and keeps only their length. It does record the steps taken, including the names of apps, buttons and web addresses, so look through it before showing it to anyone. Text typed into a detected password field is saved in workflows as `{{password}}`; pass it on replay: `run workflow login password=...`. Other typed text is kept in saved workflows, because replay needs it.
 

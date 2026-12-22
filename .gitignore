@@ -22,6 +22,8 @@ settings.json
 memory.json
 workflows.json
 job.json
+connectors.json
+phones.json
 control-*.json
 *.log
 *.log.*

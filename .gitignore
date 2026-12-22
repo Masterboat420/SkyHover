@@ -14,12 +14,38 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
-# Local secrets & runtime state
+# Personal data: never upload logs, recordings, memory, jobs or keys
+.skyhover/
+.freefall/
 keys.json
 settings.json
 memory.json
 workflows.json
+job.json
+control-*.json
 *.log
+*.log.*
+logs/
+*.jsonl
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.mp4
+*.mkv
+*.pem
+*.key
+
+# Speech models and training data
+*.onnx
+*.gguf
+*.safetensors
+*.pt
+models/
+voices/
+datasets/
+training/
 .env
 .env.*
 

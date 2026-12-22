@@ -56,8 +56,8 @@
 
 ### Option B: Run from Source (Windows, Python 3.12 / 3.13)
 ```powershell
-git clone https://github.com/<your-username>/skyhover.git
-cd skyhover
+git clone https://github.com/Masterboat420/SkyHover.git
+cd SkyHover
 uv venv --python 3.13
 uv pip install -e ".[dev]"
 .\launch-skyhover.ps1

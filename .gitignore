@@ -24,6 +24,10 @@ workflows.json
 job.json
 connectors.json
 phones.json
+joblist.json
+schedules.json
+watch.json
+usage.json
 control-*.json
 *.log
 *.log.*

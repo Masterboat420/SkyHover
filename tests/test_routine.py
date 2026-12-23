@@ -424,3 +424,20 @@ def test_enter_on_an_empty_line_never_removes_a_job(app, desk):
     desk.open_ask()
     desk.island.run_selected()
     assert _texts(desk) == ["write to Dana"]
+
+
+def test_stop_is_never_a_job(app, desk, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(desk.engine, "stop", lambda why="": stopped.append(why))
+    desk.submit("open the mail")
+    desk.submit("Stop!")
+    assert stopped and not desk.routine.list.items
+
+
+def test_what_is_said_while_the_user_has_control_is_for_this_job(app, desk, monkeypatch):
+    back = []
+    monkeypatch.setattr(desk.engine, "give_back", lambda note="": back.append(note))
+    desk.submit("open the mail")
+    desk.engine.handover.take()
+    desk.submit("then click save")
+    assert back == ["then click save"] and not desk.routine.list.items

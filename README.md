@@ -26,7 +26,7 @@
 5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
 6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
 
-Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
+Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
 
 The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
 
@@ -110,6 +110,14 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **Screen Cache (optional, off by default):** Keeps the text of the active window in RAM using the OCR built into Windows (CPU only, no VRAM), so the model can often skip the screenshot. It asks for one when text is not enough. Turn it on in **Settings > Memory and privacy**.
 - **Phone Control:** Your PC's screen, sound and SkyHover on your phone, over your own Tailscale network. Tap, scroll, zoom and type, by hand or by asking.
 - **Taking Over Is Safe:** Use the mouse or keyboard, at the PC or from a phone, and the job pauses. Choose **Carry on** and it looks at the screen again before it goes on.
+- **Asks on the Screen:** If a request could mean several things, it rings and numbers them on your screen and asks. Say a number, click one, or tap it on your phone. Before a risky step it rings the exact spot. Your clicks and typing still go to your program, and a clear request is done straight away.
+- **Job List:** Ask for something while it is busy, and it waits its turn. "Do this first", "cancel the second one" and "what's next?" work. After a problem it asks before going on.
+- **Jobs at a Set Time:** "Every Friday at 4, make the weekly report." It repeats back what it understood before saving. Look-ups run in the background; anything that needs the mouse waits until you have stepped away, or asks.
+- **Watch (off by default):** Points out a likely mistake in programs you choose, such as a wrong label or a sum that is off. Your PC does the watching, and the model gets one picture when something changed and you pause. It only makes a remark, with **Show me**, **Fix it** and **Not a mistake**.
+- **Power Mode:** Answers sooner and watches closely, with a second look before it speaks up. It always shows what it has used, and ends by itself.
+- **Usage Page:** What each model and feature used, counted on your PC, with a daily limit for everything SkyHover does by itself.
+- **Wake Word (trial, off by default):** Say "SkyHover" and what you want. It is heard on your PC only. If it doesn't catch the name the way you say it, teach it your voice in **Settings > Voice**.
+- **Starts With Windows (optional),** and can be restarted from your phone.
 - **Checks Its Work:** After bigger jobs it compares the result with what you asked for before it says done. It also notices when its steps changed nothing.
 - **Undo:** Say "undo" to put moved and renamed files back, or to bring back the earlier version of the document you had open.
 - **Learns by Watching:** Say "watch me send the report", do it once, and it can repeat it without a model. If the screen has changed, a model finishes the job the same way. It notes names of buttons and what you type, never passwords, private windows or pictures.
@@ -187,13 +195,17 @@ It never sees your password or sign-in token: signing in happens in each company
 
 SkyHover has no analytics or usage tracking. It connects to the AI service you picked, to Hugging Face and GitHub to download the speech and voice models, to Google's installer if you choose to set up Antigravity, and to the connectors you add. Your requests, and the screen text or screenshots needed to carry them out, go to the AI service you picked. Your voice is transcribed on your PC and the audio is not sent.
 
-All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `connectors.json`, `phones.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
+All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `connectors.json`, `phones.json`, `joblist.json`, `schedules.json`, `watch.json`, `usage.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
 
 Password fields detected via Windows UI Automation are listed to the model as `[PASSWORD FIELD]`. Screenshots are not redacted, so anything visible on screen can reach the model you picked.
 
 The screen cache is never written to disk. Its text is sent to the model you picked only when you make a request. It skips password managers, private browser windows and windows with a detected password field; add more apps to skip in **Settings > Memory and privacy**. Other private text on screen can be read, so turn it off when that matters.
 
 **Phone control** sends the picture and sound of your PC to your paired phones, through your Tailscale network. Nothing is recorded, and password programs are covered in the picture. Other private things on screen can be seen. Turning it on puts the PC's Tailscale name in a public register of secure addresses. If you choose the phone's own speech service for its microphone, your voice may go to Google or Apple.
+
+**Watch and power mode** send a picture of the window you are working in to the AI service you picked, without a request each time. That happens only in programs you put on the list, after something changed, and up to your daily limit. Password programs, private browser windows and windows with a detected password field are never looked at. Pictures are not kept on your PC. `usage.json` holds only numbers.
+
+**The wake word** keeps the microphone open while it is on, and the pill shows it. What is said nearby is turned into text on your PC, and dropped right away unless it begins with SkyHover's name.
 
 **Undo** keeps copies of documents you had open during a job in `.skyhover\undo`, for up to 7 days. **Connectors** run on your PC with your rights, and their keys are stored as plain text in `connectors.json`. Both can be switched off in Settings.
 

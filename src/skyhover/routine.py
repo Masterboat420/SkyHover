@@ -193,6 +193,11 @@ class Routine(QObject):
             (self.set_power if mode[0] == "power" else self.set_watch)(mode[1])
             self._say(self._mode_text(*mode), aloud=by_voice)
             return True
+        if ui.engine.paused:
+            return False  # they have control, so what they say now is for this job
+        if busy and text.lower().strip(" .,!?") in ui.stop_words:
+            ui.engine.stop("Stopped")
+            return True
         wish = joblist.wish(text)
         if wish is not None and (busy or self.list.items):
             self._on_wish(wish, how)
@@ -203,7 +208,7 @@ class Routine(QObject):
         if (plan := schedules.parse(text, self.plans.now())) is not None:
             self._offer_plan(plan)
             return True
-        if busy and not ui.engine.paused:
+        if busy:
             self.add(text, **how)
             return True
         return False

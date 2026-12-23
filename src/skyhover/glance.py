@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from freefall.commands import NORM1000, PIXELS
 from freefall.providers.base import Message
 from freefall.types import Frame
 
@@ -21,6 +22,14 @@ from .providers.antigravity import _RESTRICTED_SETTINGS, find_agy, strip_code_fe
 from .providers.claude_code import LEAN, find_claude
 
 TIMEOUT_S = 60.0
+
+
+def on_grid(spec: str, settings: SkyHoverSettings) -> bool:
+    """Whether this model gives places from 0 to 1000 instead of in pixels."""
+    try:
+        return getattr(resolve_provider(spec, settings), "coordinate_space", PIXELS) == NORM1000
+    except Exception:  # no key yet, for example: the look itself says what is wrong
+        return False
 
 
 async def glance(spec: str, settings: SkyHoverSettings, system: str, text: str, frame: Frame) -> str:

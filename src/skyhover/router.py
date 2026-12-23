@@ -143,7 +143,7 @@ async def run_background_subagent(
                 "-p",
                 full_prompt,
                 "--model",
-                model or "gemini-4-hydrogen-low",
+                model or "gemini-helium-low",
                 "--output-format",
                 "json",
                 "--disable-slash-commands",

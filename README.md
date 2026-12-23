@@ -142,7 +142,7 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 | Category | Provider Spec | Setup |
 |---|---|---|
 | **Claude Code CLI** | `claude-code:sonnet`, `claude-code:haiku`, `claude-code:opus` | Install &amp; sign in to `claude` CLI (no API key) |
-| **Google Antigravity CLI** | `antigravity:gemini-4-hydrogen-low`, `gemini-helium-low`, `gemini-4-neon-low`, etc. | Install &amp; sign in to `agy` CLI (no API key) |
+| **Google Antigravity CLI** | `antigravity:gemini-helium-low`, `gemini-4-hydrogen-low`, `gemini-4-neon-low`, etc. | Install &amp; sign in to `agy` CLI (no API key) |
 | **ChatGPT / Codex CLI** | `chatgpt:` | Install &amp; sign in to `codex` CLI (no API key) |
 | **Anthropic API** | `anthropic:claude-sonnet-5-6`, `anthropic:claude-opus-5-6` | Set `ANTHROPIC_API_KEY` in **Settings > Keys** or env |
 | **OpenAI API** | `openai:gpt-4.1` | Set `OPENAI_API_KEY` in **Settings > Keys** or env |

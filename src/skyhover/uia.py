@@ -24,6 +24,11 @@ GW_HWNDNEXT = 2
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 
+def on_grid(x: float, y: float, size: tuple[int, int] | None) -> tuple[int, int]:
+    """A place in a picture of this size on the scale of 0 to 1000. Without a size, unchanged."""
+    return (round(x * 1000 / size[0]), round(y * 1000 / size[1])) if size else (int(x), int(y))
+
+
 @dataclass
 class UIAElement:
     role: str
@@ -43,8 +48,11 @@ class UIASnapshot:
     elements: list[UIAElement] = field(default_factory=list)
     elapsed_ms: float = 0.0
 
-    def format_prompt_block(self, max_chars: int = 6500) -> str:
-        """The numbered control list a model works from."""
+    def format_prompt_block(self, max_chars: int = 6500, grid: tuple[int, int] | None = None) -> str:
+        """The numbered control list a model works from.
+
+        `grid` is the size of the picture for a model that points on a scale of 0 to 1000 instead of in pixels.
+        """
         if not self.hwnd and not self.elements:
             return ""
         l, t, r, b = self.window_rect
@@ -53,7 +61,7 @@ class UIASnapshot:
             return header + "\nClickable UI elements: (none exposed)"
         lines = [
             header,
-            "Clickable UI elements (screenshot px):",
+            f"Clickable UI elements ({'0-1000 grid' if grid else 'screenshot px'}):",
             "Prefer these to coordinates: click #N, double #N, right #N, set #N \"text\" (replaces a field's text). "
             "Numbers and coordinates count only until a line opens, closes or moves something. After such a line, use "
             'names: click "OK", set "Email" "text", click "Layer 2". SkyHover waits for each to appear, so write all the '
@@ -62,7 +70,8 @@ class UIASnapshot:
         total = sum(len(line) + 1 for line in lines)
         for number, el in enumerate(self.elements, 1):
             name = "[PASSWORD FIELD]" if el.is_password else el.name.replace("\r", " ").replace("\n", " ").strip()[:64]
-            line = f'#{number} [{el.role}] "{name}" ({el.cx}, {el.cy})'
+            cx, cy = on_grid(el.cx, el.cy, grid)
+            line = f'#{number} [{el.role}] "{name}" ({cx}, {cy})'
             if (c := el.control) is not None:
                 if c.value and c.value != name:
                     line += f' = "{c.value[:48]}"'

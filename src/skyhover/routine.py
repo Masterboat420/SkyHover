@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from . import joblist, schedules, startup, usage, wake, watch
 from .config import DATA_DIR, short_model
-from .glance import glance
+from .glance import glance, on_grid
 from .joblist import JobList, Waiting
 from .remote.touch import blocked_by_windows
 from .schedules import Plan, Schedules
@@ -60,7 +60,7 @@ class Routine(QObject):
         self.locked: Callable[[], bool] = lambda: blocked_by_windows() == "locked"
         self.watch = Watch(
             self._look, self._sig_remark.emit, apps=lambda: ui.settings.watch_apps, private=lambda: ui.settings.cache_blocked_apps,
-            own=lambda: ui.engine.exclude_hwnds, may_look=self._may_look, notes=Notes(folder / "watch.json"),
+            own=lambda: ui.engine.exclude_hwnds, may_look=self._may_look, grid=lambda: on_grid(self._watcher(), ui.settings), notes=Notes(folder / "watch.json"),
             on_look=self._sig_looked.emit, on_problem=self._sig_problem.emit,
         )  # fmt: skip
         self.waker = ContinuousVoiceListener("parakeet:v3", silence_ms=600)
@@ -546,11 +546,15 @@ class Routine(QObject):
             return False
         return not self.locked()
 
-    async def _look(self, text: str, frame, again: bool) -> str:
+    def _watcher(self) -> str:
+        """The model that watches now."""
         s = self.ui.settings
-        spec = (s.power_model or s.hard_model or s.provider) if self.ui.engine.power else (s.watch_model or s.provider)
+        return (s.power_model or s.hard_model or s.provider) if self.ui.engine.power else (s.watch_model or s.provider)
+
+    async def _look(self, text: str, frame, again: bool) -> str:
+        s, spec = self.ui.settings, self._watcher()
         with usage.counted_as(self.ui.engine.usage, "watch"):
-            return await glance(spec, s, watch.SYSTEM, text, frame)
+            return await glance(spec, s, watch.GRID_SYSTEM if on_grid(spec, s) else watch.SYSTEM, text, frame)
 
     def _on_looked(self) -> None:
         if self.ui.engine.power:

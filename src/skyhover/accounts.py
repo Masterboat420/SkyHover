@@ -27,7 +27,7 @@ CLAUDE_CODE_PAGE = "https://code.claude.com/docs/en/quickstart"
 
 # main, demanding jobs, helpers
 MODELS = {
-    "google": ("antigravity:gemini-4-hydrogen-low", "antigravity:gemini-4-neon-low", "antigravity:gemini-helium-low"),
+    "google": ("antigravity:gemini-helium-low", "antigravity:gemini-4-neon-low", "antigravity:gemini-helium-low"),
     "claude": ("claude-code:sonnet", "claude-code:opus", "claude-code:sonnet"),
 }
 KEY_MODELS = {

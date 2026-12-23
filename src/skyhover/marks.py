@@ -53,6 +53,11 @@ class Wanted:
     box: tuple[float, float, float, float] = (0, 0, 0, 0)
     label: str = ""
 
+    def scaled(self, size: tuple[int, int]) -> "Wanted":
+        """From a scale of 0 to 1000 to a picture of this size."""
+        x, y, w, h = self.box
+        return Wanted(self.id, (x * size[0] / 1000, y * size[1] / 1000, w * size[0] / 1000, h * size[1] / 1000), self.label)
+
 
 @dataclass(frozen=True)
 class Answer:

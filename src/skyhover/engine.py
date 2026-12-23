@@ -33,7 +33,7 @@ from freefall.brain.prompt import build_context, system_prompt
 from freefall.capture.displays_win import list_displays
 from freefall.capture.gate import diff_score, downscale, encode_jpeg, fit_size, thumbnail
 from freefall.clock import SessionClock
-from freefall.commands import Command, LineParser, Rejected, describe_command, parse_line, quote
+from freefall.commands import NORM1000, Command, LineParser, Rejected, describe_command, parse_line, quote
 from freefall.providers.base import Message
 from freefall.safety.gate import SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
@@ -1726,7 +1726,7 @@ class SkyHoverEngine:
             self.cb.on_display_changed(frame.display)
         return frame
 
-    async def _read_screen_text(self, mapping: Mapping, known: Sequence[str]) -> str:
+    async def _read_screen_text(self, mapping: Mapping, known: Sequence[str], grid: tuple[int, int] | None = None) -> str:
         """The active window's text from the screen cache, or "" when it is off, blocked or slow."""
         future = self.screen_cache.refresh()
         if future is None:
@@ -1739,7 +1739,7 @@ class SkyHoverEngine:
         if screen is None:
             return ""
         self._log("info", f"Screen text: {len(screen.lines)} lines ({(time.perf_counter() - t0) * 1000:.0f} ms)")
-        return format_text_block(screen, mapping, known)
+        return format_text_block(screen, mapping, known, grid)
 
     def _blank_own_area(self, image: Image.Image, display: DisplayGeometry) -> Image.Image:
         """Cover SkyHover's own window in a picture of `display`, so the model does not act on it."""
@@ -2008,6 +2008,8 @@ class SkyHoverEngine:
                 mapping = self._last_mapping = Mapping.for_frame(frame)
                 results = [(q, t.result()) for t, q in helpers.items() if t.done() and not t.cancelled()]
                 helpers = {t: q for t, q in helpers.items() if not t.done()}
+                # Some models point on a scale of 0 to 1000. Lists for them have to use it as well
+                grid = (frame.width, frame.height) if getattr(provider, "coordinate_space", "pixels") == NORM1000 else None
                 force_vision = look or self.settings.vision_mode == "always"
                 look = False
                 habit = turn == 1 and not force_vision and self._sees_better(self.last_app)
@@ -2022,7 +2024,7 @@ class SkyHoverEngine:
                         )
                         if snap.hwnd:
                             self._last_target_hwnd = snap.hwnd
-                        uia_block = snap.format_prompt_block()
+                        uia_block = snap.format_prompt_block(grid=grid)
                         control_names = [el.name for el in snap.elements]
                         self._controls = [(el.name, el.cx, el.cy) for el in snap.elements]
                         self._elements = snap.elements
@@ -2036,7 +2038,7 @@ class SkyHoverEngine:
                     except Exception:
                         uia_block = ""
 
-                screen_block = "" if force_vision else await self._read_screen_text(mapping, control_names)
+                screen_block = "" if force_vision else await self._read_screen_text(mapping, control_names, grid)
 
                 sys_text = system_prompt(
                     getattr(provider, "coordinate_space", "pixels"),
@@ -2190,7 +2192,7 @@ class SkyHoverEngine:
                         look = True
                         return
                     if asks_here and (wanted := marks.parse_mark(raw_norm)) is not None:
-                        place = self._placed(wanted, mapping, frame.display)
+                        place = self._placed(wanted.scaled(grid) if grid else wanted, mapping, frame.display)
                         if place is not None and len(marked) < marks.MOST:
                             marked.append(place)
                         return

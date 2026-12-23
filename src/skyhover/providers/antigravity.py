@@ -1,6 +1,6 @@
 """Antigravity CLI provider: plans through the user's signed-in `agy` CLI.
 
-`antigravity:<model>` (or `agy:<model>`, default `gemini-4-hydrogen-low`)
+`antigravity:<model>` (or `agy:<model>`, default `gemini-helium-low`)
 runs the official Google Antigravity CLI (`agy.exe` / `agy`) using the user's
 existing Google OAuth session. No API key is needed and no credential files are
 ever read or copied.
@@ -20,14 +20,14 @@ import time
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
-from freefall.commands import PIXELS
+from freefall.commands import NORM1000, PIXELS
 from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 from .. import usage
 from ..screen_cache import TEXT_MARKER
 from ._drain import DrainMixin
 
-DEFAULT_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_MODEL = "gemini-helium-low"
 VENDOR = "antigravity"
 MAX_SESSION_TURNS = 20
 
@@ -89,9 +89,15 @@ def strip_code_fences(text: str) -> str:
 def _has_uia_elements(messages: Sequence[Message]) -> bool:
     for m in messages:
         content = m.content or ""
-        if "Clickable UI elements (screenshot px):" in content or TEXT_MARKER in content:
+        if "Clickable UI elements (" in content or TEXT_MARKER.split("(")[0] + "(" in content:  # in pixels or on a grid
             return True
     return False
+
+
+def points_on_grid(model: str) -> bool:
+    """Whether a model gives positions from 0 to 1000 whatever the size of the picture. Measured:
+    Hydrogen does, even when asked for pixels; Helium, Carbon, Neon and the Orchestrators use pixels."""
+    return "hydrogen" in model.lower()
 
 
 def _format_prompt(
@@ -101,8 +107,10 @@ def _format_prompt(
     *,
     include_system: bool,
     force_vision: bool = False,
+    grid: bool = False,
 ) -> str:
     sections: list[str] = []
+    where = "Positions go from 0 to 1000 across the picture: 0 0 is its top left corner, 1000 1000 its bottom right."
     has_uia = _has_uia_elements(messages)
 
     if include_system:
@@ -119,12 +127,13 @@ def _format_prompt(
                 "emit Freefall commands IMMEDIATELY WITHOUT calling view_file (one fast turn). "
                 f"ONLY call view_file (MediaResolution='medium') on `{image_path}` "
                 f"({frame.width}x{frame.height} px) if the target is NOT in the list or you need visual layout inspection."
+                + (f" {where}" if grid else "")
             )
         else:
             sections.append(
                 f"Call view_file ONCE (MediaResolution='medium') on `{image_path}` "
-                f"({frame.width}x{frame.height} px, origin top-left). "
-                f"Reply ONLY with raw Freefall commands within 0..{frame.width - 1} x 0..{frame.height - 1}."
+                + ("(origin top-left). " if grid else f"({frame.width}x{frame.height} px, origin top-left). ")
+                + (f"Reply ONLY with raw Freefall commands. {where}" if grid else f"Reply ONLY with raw Freefall commands within 0..{frame.width - 1} x 0..{frame.height - 1}.")
             )
     else:
         sections.append("Do NOT call any tools. Reply directly and concisely.")
@@ -333,7 +342,7 @@ class AntigravityProvider:
         self._timeout_s = timeout_s
         self.use_persistent = use_persistent
         self.timing = StreamTiming()
-        self.coordinate_space = PIXELS
+        self.coordinate_space = NORM1000 if points_on_grid(self.model) else PIXELS
         self.used_vision = False
         self.last_sign = 0.0  # when the model last sent anything, thinking included
         self.asked = False  # the prompt has reached the model
@@ -443,6 +452,7 @@ class AntigravityProvider:
                     frame,
                     include_system=include_system,
                     force_vision=force_vision,
+                    grid=self.coordinate_space == NORM1000,
                 )
                 msg = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
                 sess.proc.stdin.write(msg.encode("utf-8"))
@@ -557,7 +567,7 @@ class AntigravityProvider:
                 image_path = tmp_dir / "screen.jpg"
                 image_path.write_bytes(frame.jpeg)
 
-            prompt = _format_prompt(messages, image_path, frame, include_system=True, force_vision=force_vision)
+            prompt = _format_prompt(messages, image_path, frame, include_system=True, force_vision=force_vision, grid=self.coordinate_space == NORM1000)
             cmd = [
                 agy_bin,
                 "-p",

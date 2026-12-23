@@ -43,6 +43,7 @@ SYSTEM = (
     'work", "fix": "what would put it right, at most 12 words", "box": [x, y, width, height]}\n'
     "box is where the mistake is, in pixels of the picture."
 )
+GRID_SYSTEM = SYSTEM.replace("in pixels of the picture.", "from 0 to 1000 across the picture: 0 0 is its top left corner, 1000 1000 its bottom right.")
 AGAIN = (
     "Someone else looked at this screen and said: {what}\nThey are often wrong. Check it yourself, reading the values and labels one by one. "
     "tell is true only if you see the same mistake."
@@ -177,6 +178,7 @@ class Watch:
         own: Callable[[], list[int]],
         may_look: Callable[[], bool],
         notes: Notes,
+        grid: Callable[[], bool] = lambda: False,  # whether the model gives places from 0 to 1000 instead of in pixels
         on_look: Callable[[], None] = lambda: None,
         on_problem: Callable[[str], None] = lambda text: None,
         reader: Any = None,
@@ -188,6 +190,7 @@ class Watch:
         self.notes, self._on_look, self._on_problem = notes, on_look, on_problem
         self._reader = reader or WindowsReader()
         self._idle, self._now = idle, now
+        self._grid = grid
         self.power = False
         self.rhythm = Rhythm()
         self._window = 0
@@ -282,7 +285,10 @@ class Watch:
             if not again or again.get("tell") is not True:
                 return None
         assert said is not None
-        return Remark(what, " ".join(str(said.get("fix") or "").split())[:120], app, title, _percent(said.get("sure")), _place(said.get("box"), image, shown, left, top), hwnd)
+        box = said.get("box")
+        if self._grid() and isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box):
+            box = [box[0] * shown.width / 1000, box[1] * shown.height / 1000, box[2] * shown.width / 1000, box[3] * shown.height / 1000]
+        return Remark(what, " ".join(str(said.get("fix") or "").split())[:120], app, title, _percent(said.get("sure")), _place(box, image, shown, left, top), hwnd)
 
     def _worth_it(self, said: dict[str, Any] | None, app: str, what: str) -> bool:
         if not said or said.get("tell") is not True or not what or _percent(said.get("sure")) < self.notes.bar():

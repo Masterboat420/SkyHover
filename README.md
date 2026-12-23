@@ -21,7 +21,7 @@
 
 1. **[Download SkyHover.exe](https://github.com/Masterboat420/SkyHover/releases/latest/download/SkyHover.exe)** and open it. Prefer a zip with a quick-start guide? [Get SkyHover.zip](https://github.com/Masterboat420/SkyHover/releases/latest/download/SkyHover.zip).
 2. Windows may say **"Windows protected your PC"**, because the app isn't code-signed. If you downloaded it from this page, choose **More info**, then **Run anyway**.
-3. Choose what powers it: a Google account, Claude Code if you already use it, an API key, or a model on your own PC.
+3. Choose what powers it: a Google account, Claude Code if you already use it, an API key, or a model on your own PC. [See how fast they are](#model-benchmarks).
 4. Choose **Practice first** to watch it plan without clicking anything, or let it use your PC.
 5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
 6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
@@ -168,21 +168,44 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 | **Ollama (Local)** | `ollama:qwen2.5vl:7b` (or any vision/text model) | Run Ollama locally (`http://localhost:11434/v1`) |
 | **OpenAI-Compatible Local** | `openai-compatible:<model>` | llama.cpp / LM Studio / vLLM (`http://127.0.0.1:8080/v1`) |
 
-### Which One Is Fastest?
+## Model Benchmarks
 
-Measured on 23 December 2026, on one PC with one internet connection. Each model did six simple jobs on the same made-up map, from the request to "done". All of them got all six right. Your times will differ.
+Small tests with the same made-up screens for every model, run on 23 December 2026 with SkyHover 0.3.0 on one PC and one internet connection. Claude ran through Claude Code, Gemini through Antigravity. Real screens are messier and your times will differ, so read this as a rough guide.
+
+### Speed
+
+Six jobs on a map with 40 labelled areas, from the request to "done". Every model got all six right.
 
 | Model | A simple click | A click it had to ask about first |
 |---|---|---|
-| Claude Haiku | 2.7 s | 6.4 s |
-| Claude Sonnet | 3.4 s | 6.1 s |
+| **Claude Haiku** | **2.7 s** | 6.4 s |
+| Claude Sonnet | 3.4 s | **6.1 s** |
 | Claude Opus | 3.8 s | 9.2 s |
 | Gemini Helium (Low) | 4.1 s | 13.8 s |
 | Gemini Hydrogen (Low) | 4.2 s | 11.0 s |
+| Gemini Helium (Medium) | 5.2 s | 12.3 s |
 | Gemini Carbon (Low) | 6.5 s | 16.6 s |
 | Gemini Neon (Low) | 10.6 s | 20.8 s |
+| Gemini Orchestrator (Carbon) | 13.3 s | 43.5 s |
 
-Claude ran through Claude Code, Gemini through Antigravity. Small models are quick, but miss more on crowded screens. That's why SkyHover can hand demanding jobs to a second, stronger model.
+A simple click is the middle time of four, after one job to warm up. The other column is a single try. Hydrogen is the average of two runs.
+
+### Spotting Mistakes (Watch)
+
+Twelve crowded screens of a map with its table. Six had one planted mistake, such as two swapped labels or a date in 2062. Six were correct.
+
+| Model | Mistakes found | False alarms | Price of one look |
+|---|---|---|---|
+| Claude Haiku | 6 of 6 | 0 of 6 | about $0.001 |
+| Claude Sonnet | 6 of 6 | 0 of 6 | about $0.02 |
+| Claude Opus | 6 of 6 | 0 of 6 | about $0.03 |
+| Gemini Helium (Low) | 6 of 6 | 0 of 6 | not reported |
+| Gemini Hydrogen (Low) | 6 of 6 | 0 of 6 | not reported |
+| Gemini Neon (Low) | 6 of 6 | 0 of 6 | not reported |
+
+Prices are list prices as Claude Code reports them. With a plan, a look counts towards your limits instead. In an earlier trial with different instructions, Haiku found 4 of 6, so results can vary.
+
+**Which one to pick?** Any of these can do everyday requests. Haiku is the fastest and cheapest, and Sonnet is nearly as fast. These tests don't measure long or difficult jobs, which SkyHover can hand to a second, stronger model.
 
 ## For Developers
 

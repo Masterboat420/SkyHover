@@ -817,6 +817,7 @@ class Island(QWidget):
         self.ring.holding = self.formation.holding = on
         self.pace.hold(on)
         self.set_step(text or "Looking again", record=False)
+        self.sync()  # it needs more room now
 
     def set_plan(self, progress: tuple[int, int, str] | None) -> None:
         """The plan's current step: (position, steps in all, text)."""
@@ -1077,6 +1078,7 @@ class Island(QWidget):
         goal = self.target()
         page = self.pages[self.state]
         page.setFixedSize(goal.size().toSize())
+        page.layout().activate()  # now, so that no text is cut for a moment
         if before != self.state or self._backdrop is None:
             self._refresh_backdrop()
         self._blur_timer.start(1500 if self.state == "rest" else 450)

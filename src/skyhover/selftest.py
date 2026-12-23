@@ -149,6 +149,19 @@ def _phone_page() -> str:
     return "page, code and sound are there"
 
 
+def _routine() -> str:
+    import datetime as dt
+
+    from . import marks, schedules, startup, wake, watch
+
+    plan = schedules.parse("every Friday at 4, make the weekly report", dt.datetime(2026, 12, 23, 10, 0))
+    if plan is None or plan.words() != "every Friday at 4:00 PM" or wake.called("Hey SkyHover, scroll down") != "scroll down":
+        raise RuntimeError("words about times or the name are not understood")
+    if marks.picked("the second one", ["a", "b"]) != 1 or watch.switch("power mode") != ("power", True):
+        raise RuntimeError("answers are not understood")
+    return f"times, choices and its name are understood; starts with Windows: {'yes' if startup.is_on() else 'no'}"
+
+
 def _connectors() -> str:
     from mcp import ClientSession  # noqa: F401
     from mcp.client.stdio import stdio_client  # noqa: F401
@@ -267,6 +280,7 @@ CHECKS: tuple[tuple[str, Callable[[], str]], ...] = (
     ("warm voice", _warm_voice),
     ("phone page", _phone_page),
     ("connectors", _connectors),
+    ("lists and times", _routine),
     ("screen readers", _screen_readers),
     ("controlling the PC", _input),
     ("installed apps", _apps),

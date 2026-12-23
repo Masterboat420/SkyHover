@@ -324,10 +324,9 @@ class Routine(QObject):
         name.setTextFormat(Qt.TextFormat.PlainText)
         words.addWidget(name)
         if about:
-            small = QLabel(about)
-            small.setFont(font(13))
-            small.setStyleSheet(f"color: {SOFT};")
-            small.setWordWrap(True)
+            from .settings_window import note
+
+            small = note(about)
             small.setTextFormat(Qt.TextFormat.PlainText)
             words.addWidget(small)
         line.addLayout(words, 1)

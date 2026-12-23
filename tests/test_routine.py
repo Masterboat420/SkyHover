@@ -441,3 +441,21 @@ def test_what_is_said_while_the_user_has_control_is_for_this_job(app, desk, monk
     desk.engine.handover.take()
     desk.submit("then click save")
     assert back == ["then click save"] and not desk.routine.list.items
+
+
+def test_no_text_is_cut_off_in_a_small_window(app, desk):
+    from PySide6.QtWidgets import QLabel
+
+    desk.engine.usage.add("watch", "claude-code:haiku", sent=3000)
+    desk.routine.list.add("a job with a rather long description that needs more than one line in a window as small as this one is " * 2)
+    for size in ((780, 520), (900, 590), (900, 660), (1400, 900)):
+        desk.window.resize(*size)
+        for page in desk.window.sections:
+            desk.window.open(page)
+            for _ in range(5):
+                app.processEvents()
+            labels = [n for n in desk.window.stack.currentWidget().findChildren(QLabel) if n.isVisible() and n.wordWrap()]
+            cut = [n.text()[:60] for n in labels if n.height() < n.heightForWidth(n.width())]
+            assert not cut, (size, page, cut)
+    row = desk.window.today_row
+    assert row.about.text().startswith("1 request")

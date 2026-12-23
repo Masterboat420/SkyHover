@@ -101,6 +101,32 @@ def button(text: str, name: str = "") -> QPushButton:
     return b
 
 
+class Page(QScrollArea):
+    """A page that is as tall as its text needs at this width. Otherwise a small window cuts lines off."""
+
+    def __init__(self, body: QWidget) -> None:
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(body)
+        body.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.widget() and event.type() == QEvent.Type.LayoutRequest:
+            self._fit()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        body = self.widget()
+        need = body.layout().heightForWidth(self.viewport().width())
+        if need > 0 and need != body.minimumHeight():
+            body.setMinimumHeight(need)
+
+
 def note(text: str, px: float = 13) -> QLabel:
     label = QLabel(text)
     label.setFont(font(px))
@@ -229,11 +255,7 @@ class SettingsWindow(QWidget):
         item.setSizeHint(QSize(0, 40))
         self.nav.addItem(item)
         if scroll:
-            area = QScrollArea()
-            area.setWidgetResizable(True)
-            area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            area.setWidget(body)
-            self.stack.addWidget(area)
+            self.stack.addWidget(Page(body))
         else:
             self.stack.addWidget(body)
         return col

@@ -45,6 +45,22 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 
 <img src="docs/images/working.png" width="840" alt="The island during a job: step 2 of 5, 'Write the email', 2 minutes 10 seconds so far, about 4 minutes left, three helper cards and a red stop button." />
 
+**It asks when it isn't sure.** Rings show what it means, right on your screen. Say a number or click one:
+
+<img src="docs/images/ask.png" width="840" alt="A map with three places ringed and numbered in blue, and a card that asks 'Which Mill should I rename?' with the choices Mill Pond, Mill Street, Miller Farm and None of these." />
+
+**It can point out a mistake before you ask** (off until you switch it on):
+
+<img src="docs/images/watch.png" width="840" alt="A quiet line on the island: 'Maple Woods is marked as Water, but the map shows Forest.' with the buttons Show me, Fix it and Not a mistake." />
+
+**Jobs wait their turn, or start at a set time:**
+
+<img src="docs/images/jobs.png" width="720" alt="The Jobs page in Settings: two jobs waiting, and two at set times, 'Make the weekly report' every Friday at 4:00 PM and 'Look up the weather in Paris' Monday to Friday at 8:00 AM." />
+
+**You can see what it uses:**
+
+<img src="docs/images/usage.png" width="720" alt="The Usage page in Settings: requests and tokens for today and the last 7 days, a daily limit for what it does by itself, and the use by model." />
+
 **Take over at any time.** Use the mouse or keyboard and the job waits. **Carry on** hands it back:
 
 <img src="docs/images/takeover.png" width="840" alt="The island while the job waits. It says 'You have control' and has a blue 'Carry on' button and a red stop button." />
@@ -63,7 +79,7 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 
 **Settings** are in plain words:
 
-<img src="docs/images/settings.png" width="720" alt="The Behaviour page in Settings: what SkyHover does, 'Ask before risky steps' switched on, how it reads the screen, which monitor it uses, and the keyboard shortcuts." />
+<img src="docs/images/settings.png" width="720" alt="The Behaviour page in Settings: what SkyHover does, 'Ask before risky steps' switched on, 'Show me on the screen' set to 'When it isn't sure', Start with Windows, how it reads the screen and when it checks the result." />
 
 *The names and tasks in these pictures are made up.*
 
@@ -151,6 +167,22 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 | **DeepSeek** | `deepseek:<model>` | Set `DEEPSEEK_API_KEY` in **Settings > Keys** or env |
 | **Ollama (Local)** | `ollama:qwen2.5vl:7b` (or any vision/text model) | Run Ollama locally (`http://localhost:11434/v1`) |
 | **OpenAI-Compatible Local** | `openai-compatible:<model>` | llama.cpp / LM Studio / vLLM (`http://127.0.0.1:8080/v1`) |
+
+### Which One Is Fastest?
+
+Measured on 23 December 2026, on one PC with one internet connection. Each model did six simple jobs on the same made-up map, from the request to "done". All of them got all six right. Your times will differ.
+
+| Model | A simple click | A click it had to ask about first |
+|---|---|---|
+| Claude Haiku | 2.7 s | 6.4 s |
+| Claude Sonnet | 3.4 s | 6.1 s |
+| Claude Opus | 3.8 s | 9.2 s |
+| Gemini Helium (Low) | 4.1 s | 13.8 s |
+| Gemini Hydrogen (Low) | 4.2 s | 11.0 s |
+| Gemini Carbon (Low) | 6.5 s | 16.6 s |
+| Gemini Neon (Low) | 10.6 s | 20.8 s |
+
+Claude ran through Claude Code, Gemini through Antigravity. Small models are quick, but miss more on crowded screens. That's why SkyHover can hand demanding jobs to a second, stronger model.
 
 ## For Developers
 

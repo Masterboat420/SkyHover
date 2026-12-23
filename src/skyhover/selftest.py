@@ -97,16 +97,19 @@ def _text() -> str:
 
 
 def _speech() -> str:
-    from .compat import local_speech
+    from .compat import local_speech, speech_model
+    from .turn_end import TurnEnd
 
+    if TurnEnd().sure(b"\0\1" * 16000) is None:
+        raise RuntimeError("the end of a request is not heard")
     speech = local_speech()
     assert speech.python_supported() and speech.runtime_available(), "speech packages are missing"
     import onnx_asr  # noqa: F401
     import onnxruntime  # noqa: F401
 
-    if not speech.installed("parakeet:v3"):
+    if not speech.installed(speech_model()):
         return "ready; the speech model downloads on first start"
-    speech._run("parakeet:v3", b"\0\0" * 16000, 16000)
+    speech._run(speech_model(), b"\0\0" * 16000, 16000)
     return "speech model loaded"
 
 

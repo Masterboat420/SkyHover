@@ -998,6 +998,7 @@ class SkyHoverEngine:
         self._netted = False  # the way back was prepared for this job
         self._remote = False  # the current job was asked for on the phone
         self._alone = False  # it was started by a schedule, so nobody may be there: risky steps always need a yes
+        self._careful = False  # it was said into an open microphone, perhaps by someone else: the same
         self.user_typing = False  # the user is writing the next request, so the keyboard is theirs
         self.power = False  # power mode: a picture goes along with every request
         self.usage = usage.UsageLog((settings._path.parent if settings._path else DATA_DIR) / "usage.json")
@@ -1322,7 +1323,7 @@ class SkyHoverEngine:
 
         asyncio.run_coroutine_threadsafe(_bg(), self._loop)
 
-    def submit_task(self, text: str, *, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), alone: bool = False) -> None:
+    def submit_task(self, text: str, *, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), alone: bool = False, careful: bool = False) -> None:
         clean = text.strip()
         if not clean:
             return
@@ -1339,6 +1340,7 @@ class SkyHoverEngine:
             self.start()
         assert self._loop is not None
         self._remote, self._display, self._spoken, self._also, self._alone = remote, display, spoken, tuple(also), alone
+        self._careful = careful
         run = self._prepared
         if run is not None and not run.dropped and held.same_words(run.text, clean):
             self._prepared = None
@@ -1440,7 +1442,7 @@ class SkyHoverEngine:
 
     # Working ahead of the user's voice. Called from the UI thread only. ------------------
 
-    def prepare(self, text: str) -> None:
+    def prepare(self, text: str, *, careful: bool = False) -> None:
         """Start on `text` without any effect yet. `submit_task` with the same words releases it."""
         clean = text.strip()
         if self._running or not clean or clean.startswith("/") or self.settings.mode == "background":
@@ -1451,6 +1453,7 @@ class SkyHoverEngine:
             return
         self.drop_prepared()
         self._remote, self._display, self._spoken, self._also, self._alone = False, 0, True, (), False  # only speech at the PC is worked on ahead
+        self._careful = careful
         if self._loop is None or not self._loop.is_running():
             self.start()
         assert self._loop is not None
@@ -1575,7 +1578,7 @@ class SkyHoverEngine:
         if self.settings.mode in ("dry-run", "guide"):
             self._log_cmd("warn", f"would ask: {{}} ({verdict.reason})", cmd)
             return True
-        if self.settings.safety_mode == "yolo" and not (self._pushed or self._remote or self._alone):
+        if self.settings.safety_mode == "yolo" and not (self._pushed or self._remote or self._alone or self._careful):
             self._log_cmd("warn", f"YOLO auto-allowed: {{}} ({verdict.reason})", cmd)
             return True
         if self.cb.on_approval is None:
@@ -1974,7 +1977,7 @@ class SkyHoverEngine:
             gate = SafetyGate(
                 confirm=self._confirm_callback,
                 live=live,
-                confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone),
+                confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone or self._careful),
                 platform="windows",
             )
             backend = self._backend_factory() if live else _NullBackend()
@@ -2651,7 +2654,7 @@ class SkyHoverEngine:
             return f"{label}: the arguments have to be one JSON object on the same line."
         self._beside = True
         what = f"{name}: {tool.replace('_', ' ').replace('-', ' ')}"
-        always = self.settings.safety_mode == "safety" or self._remote or self._alone
+        always = self.settings.safety_mode == "safety" or self._remote or self._alone or self._careful
         if always and self.connectors.must_ask(name, found) and label not in allowed:
             details = "\n".join(f"{k}: {str(v)[:200]}" for k, v in list(given.items())[:8])
             self.spoken_request = say("use_tool", self.speaker_language, what=what) + " " + say("yes_no", self.speaker_language)
@@ -2763,7 +2766,7 @@ class SkyHoverEngine:
         gate = SafetyGate(
             confirm=self._confirm_callback,
             live=live,
-            confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone),
+            confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone or self._careful),
             platform="windows",
         )
         backend = self._backend_factory() if live else _NullBackend()

@@ -23,6 +23,7 @@ class Waiting:
     display: int = 0
     spoken: bool = False  # came from speech recognition
     also: tuple[str, ...] = ()  # other ways it could be heard
+    careful: bool = False  # said into an open microphone, so risky steps always need a yes
 
 
 class JobList:
@@ -38,7 +39,7 @@ class JobList:
                 if str(row["text"]).strip():
                     self._last += 1
                     also = tuple(str(a) for a in row.get("also") or ())
-                    self.items.append(Waiting(self._last, str(row["text"]), bool(row.get("remote")), int(row.get("display") or 0), bool(row.get("spoken")), also))
+                    self.items.append(Waiting(self._last, str(row["text"]), bool(row.get("remote")), int(row.get("display") or 0), bool(row.get("spoken")), also, bool(row.get("careful"))))
 
     def _changed(self) -> None:
         with contextlib.suppress(OSError):
@@ -48,12 +49,12 @@ class JobList:
             tmp.replace(self.path)
         self.on_change()
 
-    def add(self, text: str, *, first: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = ()) -> Waiting | None:
+    def add(self, text: str, *, first: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), careful: bool = False) -> Waiting | None:
         """None if the list is full."""
         if len(self.items) >= MOST:
             return None
         self._last += 1
-        new = Waiting(self._last, text.strip(), remote, display, spoken, tuple(also))
+        new = Waiting(self._last, text.strip(), remote, display, spoken, tuple(also), careful)
         self.items.insert(0 if first else len(self.items), new)
         self._changed()
         return new

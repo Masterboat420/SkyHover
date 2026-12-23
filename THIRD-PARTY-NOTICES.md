@@ -23,11 +23,13 @@ SkyHover uses Qt without changing it. You can replace the Qt version: change it 
 
 ## Speech models
 
-These are not in this repository. SkyHover downloads them to your PC.
+Smart Turn is part of this repository. SkyHover downloads the others to your PC.
 
 | Model | Licence |
 |---|---|
 | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA, [converted to ONNX](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) by istupakov | CC BY 4.0 |
+| [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) by Moondream, trained further from Parakeet v3 and [converted to ONNX](https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx) by Olicorne | CC BY 4.0 |
+| [Smart Turn v3.2](https://huggingface.co/pipecat-ai/smart-turn-v3) by Daily | BSD 2-Clause, see [assets/smart-turn/license.txt](assets/smart-turn/license.txt) |
 | [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) by Supertone | BigScience Open RAIL-M, which forbids some uses, such as deceiving or harming people |
 | [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) by Kyutai: the program is MIT, the [models](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning) are CC BY 4.0 | MIT, CC BY 4.0 |
 | Voices Anna and Vera: speakers p228 and p229 of the [VCTK corpus](https://datashare.ed.ac.uk/handle/10283/3443), University of Edinburgh | CC BY 4.0 |

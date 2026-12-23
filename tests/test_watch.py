@@ -291,7 +291,7 @@ def test_the_name_as_this_user_says_it():
 
 def test_only_the_name_starts_anything(app, desk, monkeypatch):  # noqa: F811
     opened = []
-    monkeypatch.setattr(desk, "listen_once", opened.append)
+    monkeypatch.setattr(desk, "keep_listening", lambda: opened.append(True))
     monkeypatch.setattr(desk.routine.waker, "stop", lambda: None)
     desk.settings.wake_word = True
     desk.routine._on_heard("We should delete everything today")
@@ -300,6 +300,7 @@ def test_only_the_name_starts_anything(app, desk, monkeypatch):  # noqa: F811
     assert opened and not desk.started, "the name alone only listens"
     desk.routine._on_heard("SkyHover, open my email")
     assert desk.started[0][0] == "open my email" and desk.started[0][1]["spoken"]
+    assert desk.started[0][1]["careful"] and len(opened) == 2, "it goes on listening, and risky steps need a yes"
     stopped = []
     monkeypatch.setattr(desk.engine, "stop", lambda why="": stopped.append(why))
     desk.routine._on_heard("SkyHover, stop")

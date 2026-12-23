@@ -45,6 +45,7 @@ logs/
 
 # Speech models and training data
 *.onnx
+!assets/smart-turn/smart-turn-v3.2-cpu.onnx
 *.gguf
 *.safetensors
 *.pt

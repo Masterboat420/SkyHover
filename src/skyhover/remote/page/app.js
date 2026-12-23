@@ -51,7 +51,7 @@ function open() {
   show($("app"), true);
   ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/live");
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { retry = 500; clearTimeout(offlineTimer); offlineTimer = 0; show($("offline"), false); look(); };
+  ws.onopen = () => { retry = 500; clearTimeout(offlineTimer); offlineTimer = 0; show($("offline"), false); look(); if (mic?.open) say("sound", { do: "open" }); };
   ws.onmessage = ({ data }) => (typeof data === "string" ? hear(JSON.parse(data)) : draw(data));
   ws.onclose = ({ code }) => {
     ws = null;
@@ -72,6 +72,8 @@ function hear(m) {
   else if (m.t === "screen") newScreen(m);
   else if (m.t === "pointer") { pointer = m; placePointer(); }
   else if (m.t === "heard") heard(m.text);
+  else if (m.t === "hearing") { if (mic?.open) tell(m.text, false, 8000); }
+  else if (m.t === "ears") earsAre(m.on, m.why);
 }
 
 document.addEventListener("visibilitychange", () => (document.hidden ? (stopMic(false), own?.abort(), say("view", { on: false })) : look()));
@@ -416,8 +418,8 @@ awake();
 let ear = null;
 const LOUD = new Float32Array(256).map((_, i) => { const y = i / 127.5 - 1; return (Math.sign(y) * (Math.pow(256, Math.abs(y)) - 1)) / 255; });
 function play(buffer, v) {
-  if (!ear || mic || own) return;
   const small = v.getUint8(1) === 2, channels = v.getUint8(2), rate = v.getUint16(3) * 10, what = v.getUint8(5);
+  if (!ear || own || (mic && !(mic.open && what === 1))) return; // an open microphone would hear the PC's sound; SkyHover's voice may play
   const samples = small ? Float32Array.from(new Uint8Array(buffer, 6), (b) => LOUD[b]) : Float32Array.from(new Int16Array(buffer, 6), (s) => s / 32768);
   ear.node.port.postMessage({ what, rate, channels, samples }, [samples.buffer]);
 }
@@ -441,16 +443,26 @@ $("hear").onclick = () => { const on = !ear; listen(on); if (on) tell("You'll he
 // It was on last time: the first tap anywhere brings it back
 if (localStorage.sound) addEventListener("pointerup", (e) => { if (!ear && !e.target.closest?.("#hear")) listen(true); }, { once: true, capture: true });
 
-// Speaking: tap, talk, tap again
+// Speaking. Open: tap once and go on talking; the PC notices where each request ends. Single: tap, talk, tap again.
 let mic = null;
-$("mic").onclick = () => (own ? own.stop() : mic ? stopMic(true) : ears === "phone" && Recognition ? ownMic() : startMic());
+$("mic").onclick = () => {
+  if (own) own.stop();
+  else if (mic) stopMic(true);
+  else if (ears === "phone") ownMic();
+  else startMic();
+};
 
 // Or the phone's own speech service: Google's on Android, Apple's on iPhone. It may send the sound to
 // them, and it listens for one language, so the PC's recognition stays the one to start with.
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 const TONGUES = [...new Set([...(navigator.languages || []), navigator.language, "en-US"].filter((l) => l?.includes("-")))];
 const tongueName = (code) => { try { return new Intl.DisplayNames([code], { type: "language" }).of(code); } catch { return code; } };
-let own = null, ears = localStorage.ears === "phone" ? "phone" : "pc";
+const EARS = { // how the microphone works, one after the other
+  open: ["Mic: stays open", "Tap once, then talk, one request after another. Your PC notices when you've finished. Your voice goes nowhere else."],
+  one: ["Mic: tap to send", "Tap, talk, and tap again to send. Your PC listens, and your voice goes nowhere else."],
+  ...(Recognition && { phone: ["Mic: phone's service", "The phone's own speech service listens now, one request at a time. It may send your voice to Google or Apple."] }),
+};
+let own = null, ears = localStorage.ears in EARS ? localStorage.ears : "open";
 let tongue = TONGUES.includes(localStorage.tongue) ? localStorage.tongue : TONGUES[0];
 async function ownMic() {
   const r = new Recognition();
@@ -488,8 +500,10 @@ async function ownMic() {
   try { r.start(); } catch { done(); }
 }
 $("ears").onclick = () => {
-  ears = localStorage.ears = ears === "pc" ? "phone" : "pc";
-  tell(ears === "phone" ? "The phone's own speech service listens now. It may send your voice to Google or Apple." : "Your PC listens now. Your voice goes nowhere else.");
+  const all = Object.keys(EARS);
+  ears = localStorage.ears = all[(all.indexOf(ears) + 1) % all.length];
+  if (mic) stopMic(false);
+  tell(EARS[ears][1]);
   renderOptions();
 };
 $("tongue").onclick = () => { tongue = localStorage.tongue = TONGUES[(TONGUES.indexOf(tongue) + 1) % TONGUES.length]; renderOptions(); };
@@ -498,33 +512,47 @@ async function startMic() {
     const sound = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     const ctx = new AudioContext();
     await ctx.audioWorklet.addModule("/recorder.js");
-    const node = new AudioWorkletNode(ctx, "recorder");
+    const node = new AudioWorkletNode(ctx, "recorder"), open = ears === "open";
     node.port.onmessage = ({ data }) => { if (mic && ws?.readyState === 1) ws.send(data); };
     ear?.node.port.postMessage("hush");
-    say("sound", { do: "start" });
+    say("sound", { do: open ? "open" : "start" });
     ctx.createMediaStreamSource(sound).connect(node);
-    mic = { sound, ctx, limit: setTimeout(() => stopMic(true), 58000) };
+    mic = { sound, ctx, open, limit: open ? 0 : setTimeout(() => stopMic(true), 58000) };
     $("mic").classList.add("on");
-    $("mic").setAttribute("aria-label", "Send what I said");
-    tell("Listening. Tap the microphone again to send.", false, 60000);
+    if (open) {
+      sound.getAudioTracks()[0].onended = () => { if (mic?.open) { stopMic(true); tell("Your phone closed the microphone.", true); } };
+      try { mic.awake = await navigator.wakeLock?.request("screen"); } catch { /* not allowed now */ }
+      $("mic").setAttribute("aria-label", "Stop listening");
+      tell("Listening. Just talk, one request after another. Tap the microphone to stop.", false, 7000);
+    } else {
+      $("mic").setAttribute("aria-label", "Send what I said");
+      tell("Listening. Tap the microphone again to send.", false, 60000);
+    }
   } catch { tell("The microphone isn't allowed for this page. You can change that in your browser's site settings."); }
 }
 function stopMic(use) {
   if (!mic) return;
-  const { sound, ctx, limit } = mic;
+  const { sound, ctx, limit, open, awake: screen } = mic;
   clearTimeout(limit);
-  sound.getTracks().forEach((t) => t.stop());
+  screen?.release?.();
+  sound.getTracks().forEach((t) => { t.onended = null; t.stop(); });
   setTimeout(() => {
     mic = null;
     ctx.close();
-    say("sound", { do: use ? "end" : "cancel" });
+    say("sound", { do: open ? "close" : use ? "end" : "cancel" });
   }, use ? 150 : 0);
   $("mic").classList.remove("on");
   $("mic").setAttribute("aria-label", "Speak");
-  if (use) tell("One moment…", false, 20000); else show($("toast"), false);
+  if (use && !open) tell("One moment…", false, 20000); else show($("toast"), false);
 }
 function heard(text) {
   if (!text) tell("I didn't catch that. Try again, closer to the phone.");
+  else if (mic?.open) tell("\u201c" + text + "\u201d", false, 3500);
+}
+function earsAre(on, why) { // the PC closed the open microphone
+  if (on || !mic?.open) return;
+  stopMic(true);
+  tell(why === "quiet" ? "Nothing was said for a minute, so the microphone is off." : "The microphone is off.", false, 4000);
 }
 
 // Showing what is going on --------------------------------------------------------------------------------
@@ -561,7 +589,7 @@ function renderOptions() {
   $("quality").textContent = NAMES[quality];
   $("way").textContent = way === "touch" ? "Tap to click" : "Trackpad";
   show($("ears"), Boolean(Recognition));
-  $("ears").textContent = ears === "phone" ? "Mic: phone's service" : "Mic: your PC";
+  $("ears").textContent = EARS[ears][0];
   show($("tongue"), Boolean(Recognition) && ears === "phone" && TONGUES.length > 1);
   $("tongue").textContent = tongueName(tongue);
   const at = facts.monitors.findIndex((m) => m.id === monitor);

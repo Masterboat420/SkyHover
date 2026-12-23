@@ -39,6 +39,8 @@ def build() -> int:
         "--add-data",
         f"{ASSETS / 'nvda'};assets/nvda",
         "--add-data",
+        f"{ASSETS / 'smart-turn'};assets/smart-turn",
+        "--add-data",
         f"{ROOT / 'src' / 'skyhover' / 'fusion'};skyhover/fusion",
         "--add-data",
         f"{ROOT / 'src' / 'skyhover' / 'warm'};skyhover/warm",

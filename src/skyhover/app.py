@@ -112,7 +112,7 @@ def main() -> int:
     settings = SkyHoverSettings.load()
     workflows = WorkflowStore()
     overlay = ScreenOverlay()
-    voice = VoiceRecorder("parakeet:v3")
+    voice = VoiceRecorder()
     engine = SkyHoverEngine(settings=settings, workflows=workflows)
     engine.start()
 

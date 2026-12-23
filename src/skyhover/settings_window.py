@@ -513,7 +513,8 @@ class SettingsWindow(QWidget):
         self.wake_teach_btn = button("Teach it my voice")
         self.wake_row = g.row(
             "Wake it by name (trial)",
-            "Say \u201cSkyHover\u201d and then what you want. It listens on this PC all the time, and sends nothing until it hears its name.",
+            "Say \u201cSkyHover\u201d and then what you want. It listens on this PC all the time, and sends nothing until it hears its name. "
+            "Then keep talking: it takes one request after another until you say \u201cthat\u2019s all\u201d or are quiet for 20 seconds.",
             self.wake_teach_btn, self.wake_switch,
         )
         self.refresh_mic_btn = button("Refresh list")

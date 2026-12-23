@@ -30,7 +30,6 @@ NEXT_AFTER_MS = 1300  # a moment to read how the last job ended
 AWAY_S = 120.0  # nobody touched the PC for this long: the mouse is free
 LATE_S = 3600.0  # a job that could not start within the hour is asked about instead
 POWER_AWAY_S = 300.0
-WAKE_ANSWER_MS = 12000
 
 
 class Routine(QObject):
@@ -63,7 +62,7 @@ class Routine(QObject):
             own=lambda: ui.engine.exclude_hwnds, may_look=self._may_look, grid=lambda: on_grid(self._watcher(), ui.settings), notes=Notes(folder / "watch.json"),
             on_look=self._sig_looked.emit, on_problem=self._sig_problem.emit,
         )  # fmt: skip
-        self.waker = ContinuousVoiceListener("parakeet:v3", silence_ms=600)
+        self.waker = ContinuousVoiceListener(silence_ms=700)
         self._waking = False  # the microphone for the name is being opened
         self._samples: list[str] = []
         self._teaching = False
@@ -182,10 +181,10 @@ class Routine(QObject):
 
     # What people say about all this -------------------------------------------------------------------
 
-    def take(self, text: str, *, by_voice: bool, remote: bool, display: int, spoken: bool = False, also: Sequence[str] = ()) -> bool:
+    def take(self, text: str, *, by_voice: bool, remote: bool, display: int, spoken: bool = False, also: Sequence[str] = (), careful: bool = False) -> bool:
         """Deal with a sentence that is about the list, a time or a mode. False: it is an ordinary request."""
         ui, busy = self.ui, self.ui.engine.is_running
-        how: dict[str, Any] = {"by_voice": by_voice, "remote": remote, "display": display, "spoken": spoken or by_voice, "also": tuple(also)}
+        how: dict[str, Any] = {"by_voice": by_voice, "remote": remote, "display": display, "spoken": spoken or by_voice, "also": tuple(also), "careful": careful}
         if watch.this_program(text):
             self._add_front(tell=True)
             return True
@@ -226,8 +225,8 @@ class Routine(QObject):
 
     # The job list ----------------------------------------------------------------------------------------
 
-    def add(self, text: str, *, first: bool = False, by_voice: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = ()) -> None:
-        if self.list.add(text, first=first, remote=remote, display=display, spoken=spoken, also=also) is None:
+    def add(self, text: str, *, first: bool = False, by_voice: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), careful: bool = False) -> None:
+        if self.list.add(text, first=first, remote=remote, display=display, spoken=spoken, also=also, careful=careful) is None:
             self._say(f"The list is full. It holds {joblist.MOST} jobs.", aloud=by_voice, ok=False)
             return
         short = text if len(text) <= 60 else text[:59].rstrip() + "…"
@@ -288,7 +287,7 @@ class Routine(QObject):
             return
         job = self.list.next()
         if job is not None:
-            self.ui.begin_job(job.text, remote=job.remote, display=job.display, spoken=job.spoken, also=job.also)
+            self.ui.begin_job(job.text, remote=job.remote, display=job.display, spoken=job.spoken, also=job.also, careful=job.careful)
 
     def _offer_list(self) -> None:
         if not self.held or not self.list.items or not self._free:
@@ -659,7 +658,7 @@ class Routine(QObject):
             def _open() -> None:
                 try:
                     self.waker.start(
-                        device_name=ui.settings.mic_device, silence_ms=600,
+                        device_name=ui.settings.mic_device, silence_ms=700,
                         on_transcript=self._sig_heard.emit, on_error=self._sig_wake_error.emit,
                     )  # fmt: skip
                 except Exception as exc:
@@ -690,11 +689,11 @@ class Routine(QObject):
             ui._take_answer(rest)
         elif ui.engine.is_running and rest.lower() in ui.stop_words:
             ui.engine.stop("Stopped by voice")
-        elif len(words) >= 2:
-            ui.submit(rest, by_voice=True)
-        else:  # only the name: listen for the rest
+        else:  # from here on they can go on talking, without the name each time
             self.waker.stop()
-            ui.listen_once(WAKE_ANSWER_MS)
+            ui.keep_listening()
+            if len(words) >= 2:
+                ui.submit(rest, by_voice=True, careful=True)
 
     def teach_name(self) -> None:
         """Hear the name three times the way this user says it, and keep how it was written down."""

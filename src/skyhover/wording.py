@@ -119,6 +119,20 @@ _GUIDE = re.compile(
 )
 
 
+_MIC_OFF = re.compile(
+    r"^\W*(?:ok |okay |thanks |thank you |merci )*\W*(?:(?:you can |please )?stop listening|that(?:'s| is|s) all(?: for now| thanks| thank you)?|"
+    r"(?:turn |switch )?(?:the )?mic(?:rophone)? off|(?:turn|switch) off (?:the |your )?mic(?:rophone)?|goodbye|"
+    r"(?:arr[êe]te|tu peux arr[êe]ter) d'[ée]couter|c'est tout(?: pour (?:l'instant|le moment))?|(?:ferme|coupe|[ée]teins) (?:le |ton )?micro|au revoir)"
+    r"(?: please| thanks| thank you| merci)?\W*$",
+    re.I,
+)
+
+
+def closes_mic(text: str) -> bool:
+    """Whether these words only mean: stop listening to me."""
+    return bool(_MIC_OFF.match(" ".join(re.sub(r"[.,!?;:…]+", " ", text.replace("’", "'")).split())))
+
+
 def wants_repeat(text: str) -> bool:
     return bool(_REPEAT.match(text))
 

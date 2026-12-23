@@ -19,6 +19,7 @@ from .remote import PhoneServer, tailscale
 from .remote.devices import CODE_LASTS_S, Devices
 from .screen_cache import WindowsReader, is_blocked
 from .theme import SOFT, font
+from .voice import Ears
 from .wording import end_message, shorten
 
 if TYPE_CHECKING:
@@ -73,6 +74,7 @@ class PhoneLink(QObject):
             on_pair=self._sig_pair.emit,
             on_change=self._sig_change.emit,
             hear=lambda sound: ui.voice.transcribe(sound, 16000),
+            ears=Ears,
             hidden_windows=lambda: private_windows(ui.settings.cache_blocked_apps),
             may_touch=lambda: ui.settings.phone_touch,
         )
@@ -278,9 +280,14 @@ class PhoneLink(QObject):
             QTimer.singleShot(700, ui.restart)
         elif kind == "ask":
             text = data["text"]
+            if data.get("open") is True and engine.is_running and len(text.split()) < 2 and text.lower().strip(" .,!?") not in ui.stop_words:
+                return  # one word into an open microphone is more likely a cough than a job
             if engine.paused:
                 self._add("you", text)
                 engine.give_back(text)
+            elif ui.island.confirming and self._question is not None and data.get("spoken") is True:
+                self._add("you", text)
+                ui._take_answer(text, tell=self.note)
             elif ui.island.confirming:
                 self._add("skyhover", "There is a question to answer first." if self._question else "Something needs an answer at the PC first.")
             elif text.startswith("/"):

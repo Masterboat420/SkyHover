@@ -1,4 +1,4 @@
-"""On-device voice input (WASAPI-first, native sample rate + Parakeet V3) and local SAPI TTS."""
+"""On-device voice input (WASAPI-first, native sample rate + Parakeet) and local SAPI TTS."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Callable, Iterator
 import numpy as np
 
 from .screenreader import ScreenReader
+from .turn_end import shared as shared_turn_end
 
 SAMPLE_RATE = 16_000
 
@@ -149,10 +150,9 @@ def _to_int16_bytes(chunks: list[np.ndarray], is_float: bool) -> tuple[bytes, in
 
 
 class VoiceRecorder:
-    """WASAPI-first recorder using each device's native sample rate + local Parakeet V3."""
+    """WASAPI-first recorder using each device's native sample rate + local Parakeet."""
 
-    def __init__(self, model_spec: str = "parakeet:v3") -> None:
-        self.model_spec = model_spec
+    def __init__(self) -> None:
         self._stream = None
         self._chunks: list[np.ndarray] = []
         self._lock = threading.Lock()
@@ -172,12 +172,15 @@ class VoiceRecorder:
         self,
         on_ready: Callable[[bool, str], None] | None = None,
         on_progress: Callable[[str], None] | None = None,
+        *,
+        may_upgrade: bool = True,
     ) -> None:
         def _worker() -> None:
             try:
                 import importlib.util
                 import sys
 
+                from .compat import ULTRA, V3, give_up_on, speech_model
                 from .compat import local_speech as _load_local_speech
 
                 local_speech = _load_local_speech()
@@ -194,7 +197,7 @@ class VoiceRecorder:
                     if on_ready:
                         on_ready(False, local_speech.NO_RUNTIME)
                     return
-                if not local_speech.installed(self.model_spec):
+                def _get(spec: str) -> None:
                     last_pct = -5
 
                     def _prog(frac: float) -> None:
@@ -203,16 +206,35 @@ class VoiceRecorder:
                         if pct >= last_pct + 5 or pct == 100:
                             last_pct = pct
                             if on_progress:
-                                on_progress(f"Downloading voice model ({self.model_spec})… {pct}%")
+                                on_progress(f"Downloading the speech model… {pct}%")
 
                     if on_progress:
-                        on_progress(f"First run: downloading voice model ({self.model_spec})…")
-                    local_speech.install(self.model_spec, progress=_prog)
+                        on_progress("Downloading the speech model…")
+                    local_speech.install(spec, progress=_prog)
+
+                spec = speech_model()
+                if not local_speech.installed(spec):
+                    _get(spec)
                 if on_progress:
-                    on_progress(f"Loading voice model ({self.model_spec})…")
-                local_speech._run(self.model_spec, None)
+                    on_progress("Loading the speech model…")
+                try:
+                    local_speech._run(spec, None)
+                except Exception:
+                    if not give_up_on(spec):
+                        raise
+                    spec = speech_model()
+                    local_speech._run(spec, None)
                 if on_ready:
-                    on_ready(True, f"{self.model_spec} ready")
+                    on_ready(True, f"{spec} ready")
+                if spec == V3 and may_upgrade:  # listening works already; the better one comes in the background
+                    try:
+                        _get(ULTRA)
+                        local_speech._run(ULTRA, None)
+                    except Exception:
+                        give_up_on(ULTRA)
+                        local_speech._run(V3, None)
+                    if on_ready:
+                        on_ready(True, f"{speech_model()} ready")
             except Exception as exc:
                 if on_ready:
                     on_ready(False, str(exc))
@@ -315,11 +337,14 @@ class VoiceRecorder:
         sr = sample_rate or self.sample_rate or SAMPLE_RATE
         if not pcm or len(pcm) < sr // 5:
             return ""
-        from .compat import local_speech as _load_local_speech
+        return understand(pcm, sr)
 
-        local_speech = _load_local_speech()
 
-        return local_speech._run(self.model_spec, pcm, sr)
+def understand(pcm: bytes, rate: int = SAMPLE_RATE) -> str:
+    """Speech as text, on this PC."""
+    from .compat import local_speech, speech_model
+
+    return local_speech()._run(speech_model(), pcm, rate).strip()
 
 
 def test_microphone(device_name: str = "", duration_s: float = 1.5) -> tuple[bool, str]:
@@ -339,7 +364,10 @@ def test_microphone(device_name: str = "", duration_s: float = 1.5) -> tuple[boo
 _UNFINISHED = frozenset(
     "a an and are as at because but by could for from how if into is my of or please so than the then to um uh was "
     "when where which while who with would your "
-    "et ou puis le la les un une des du de dans sur avec pour que qui à au aux mon ma mes ce cette si parce mais".split()
+    "et ou puis le la les un une des du de dans sur avec pour que qui à au aux mon ma mes ce cette si parce mais "
+    # These too are seldom the last word of a request
+    "except into near until about between every each some any another next euh hmm our their its via "
+    "sauf près jusqu'au jusqu'à entre chaque quelques vers sans chez leur leurs notre votre son sa ses d'un d'une".split()
 )
 PAUSE_MS = 150  # a pause this long is enough to read what was said so far
 LIVE_EVERY_S = 0.35
@@ -350,6 +378,22 @@ def sounds_finished(text: str) -> bool:
     clean = text.strip()
     words = re.findall(r"[\w']+", clean.lower())
     return bool(words) and words[-1] not in _UNFINISHED and not clean.endswith((",", "-", "…", "..."))
+
+
+SURE, UNLIKELY = 0.8, 0.2  # Smart Turn's answer, from 0 to 1
+
+
+def how_long(usual_ms: int, finished: bool, sure: float | None) -> int:
+    """How much silence ends a request (ms), from the words and from how they were said.
+
+    The two notice different things, so only when they agree is the wait short, or long. The numbers come
+    from a test with 240 spoken sentences, finished and unfinished, in English and French.
+    """
+    if sure is None:
+        return max(400, usual_ms - 100) if finished else usual_ms + 600
+    if finished:
+        return max(350, usual_ms - 350) if sure >= SURE else usual_ms + 500
+    return usual_ms + 500 if sure >= SURE else usual_ms + 1500
 
 
 class _VADState:
@@ -505,9 +549,12 @@ class _LiveReader:
         on_partial=None,
         on_pause=None,
         on_resume=None,
+        turn: Callable[[bytes], float | None] | None = None,
+        along: bool = True,  # read while they speak too, not only at a pause
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.vad, self.rate, self.transcribe, self.usual_ms = vad, rate, transcribe, usual_ms
+        self.turn, self.along = turn, along
         self.on_begin, self.on_partial, self.on_pause, self.on_resume = on_begin, on_partial, on_pause, on_resume
         self.enabled = on_partial is not None and on_pause is not None
         self.clock = clock
@@ -537,15 +584,17 @@ class _LiveReader:
             if self.on_resume:
                 self.on_resume()
         if pause >= PAUSE_MS:
-            text = self.transcribe(vad.so_far())
+            sound = vad.so_far()
+            text = self.transcribe(sound)
+            sure = self.turn(sound) if self.turn is not None and text else None
             after = vad.progress()
             if not text or after[0] != utterance or after[1] - spoken > self.rate * self.NOISE_MS / 1000:
                 return  # they went on while it was read
             self._paused = (utterance, spoken, text)
             finished = sounds_finished(text)
-            vad.wait_for(max(400, self.usual_ms - 100) if finished else self.usual_ms + 600)
-            (self.on_pause if finished else self.on_partial)(text)
-        elif self.clock() >= self._next:
+            vad.wait_for(how_long(self.usual_ms, finished, sure))
+            (self.on_pause if finished and (sure is None or sure >= UNLIKELY) else self.on_partial)(text)
+        elif self.along and self.clock() >= self._next:
             text = self.transcribe(vad.so_far())
             self._next = self.clock() + LIVE_EVERY_S
             if text and vad.progress()[0] == utterance:
@@ -558,30 +607,100 @@ class _LiveReader:
         return self._paused[2]
 
 
-class ContinuousVoiceListener:
-    """Open-ended hands-free WASAPI mic listener with auto-VAD and background Parakeet V3 STT."""
+class Ears:
+    """Turns a stream of sound into finished requests. Where the sound comes from, a microphone here or a
+    phone, is up to the caller: it calls `feed` with 16-bit samples of one channel.
 
-    def __init__(self, model_spec: str = "parakeet:v3", silence_ms: int = 1100) -> None:
-        self.model_spec = model_spec
+    With the live callbacks, `on_partial` gets the words so far while the user speaks, `on_pause` the likely
+    whole sentence at a short pause, and `on_resume` means they went on after that. `on_transcript` is always
+    the final word. All of them are called on this object's own thread.
+    """
+
+    def __init__(
+        self,
+        rate: int = SAMPLE_RATE,
+        *,
+        silence_ms: int = 700,
+        transcribe: Callable[[bytes, int], str] = understand,
+        turn: Callable[[bytes, int], float | None] | None = shared_turn_end.sure,
+        on_transcript: Callable[[str], None] | None = None,
+        on_transcribing: Callable[[], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+        on_begin: Callable[[], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+        on_pause: Callable[[str], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+    ) -> None:
+        self.rate, self.muted = rate, False
+        self.vad = _VADState(sample_rate=rate, silence_ms=silence_ms)
+        self._transcribe = transcribe
+        self._on_transcript, self._on_transcribing, self._on_error = on_transcript, on_transcribing, on_error
+        self._queue: queue.Queue[tuple[bytes, int, int] | None] = queue.Queue()
+        along = on_partial is not None
+        if turn is not None:  # reading along is needed to weigh a pause, even if nobody wants the words yet
+            on_partial, on_pause = on_partial or (lambda _t: None), on_pause or (lambda _t: None)
+        self._live = _LiveReader(
+            self.vad, rate, lambda pcm: transcribe(pcm, rate), usual_ms=silence_ms, on_begin=on_begin, on_partial=on_partial,
+            on_pause=on_pause, on_resume=on_resume, along=along, turn=(lambda pcm: turn(pcm, rate)) if turn is not None else None,
+        )  # fmt: skip
+        threading.Thread(target=self._work, name="skyhover-ears", daemon=True).start()
+
+    def feed(self, chunk: np.ndarray) -> tuple[float, bool]:
+        """(level from 0 to 1, whether someone is speaking)"""
+        if self.muted:
+            if self.vad.is_speaking or self.vad.progress()[1]:
+                self.vad.forget()  # words from before SkyHover spoke are not an answer to it
+            return 0.0, False
+        before = self.vad.progress()
+        utterance, level, speaking = self.vad.feed(chunk)
+        if utterance is not None:
+            self._queue.put((utterance, before[0], before[1]))
+        return level, speaking
+
+    def stop(self) -> None:
+        self._queue.put(None)
+
+    def _work(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=0.03 if self._live.enabled else None)
+            except queue.Empty:
+                try:
+                    self._live.step()
+                except Exception:
+                    pass  # the final transcript will report a real problem
+                continue
+            if item is None:
+                break
+            pcm, utterance, spoken = item
+            try:
+                text = self._live.final(utterance, spoken)
+                if text is None:
+                    if self._on_transcribing is not None:
+                        self._on_transcribing()
+                    text = self._transcribe(pcm, self.rate)
+                if self._on_transcript is not None:
+                    self._on_transcript(text)
+            except Exception as exc:
+                if self._on_error is not None:
+                    self._on_error(f"STT error: {exc}")
+
+
+class ContinuousVoiceListener:
+    """The open microphone of this PC (WASAPI). What it hears goes through `Ears`."""
+
+    def __init__(self, silence_ms: int = 700) -> None:
         self.silence_ms = silence_ms
         self._stream = None
         self._lock = threading.Lock()
         self._running = False
         self._muted = False
-        self._is_float = False
         self.sample_rate = SAMPLE_RATE
         self.active_device_name = ""
         self.frames_received = 0
         self._last_level_ts = 0.0
-        self._vad: _VADState | None = None
-        self._stt_queue: queue.Queue[tuple[bytes, int, int, int] | None] = queue.Queue()
-        self._stt_thread: threading.Thread | None = None
+        self._ears: Ears | None = None
         self._watchdog_gen = 0
-
-    def _transcribe(self, pcm: bytes, rate: int) -> str:
-        from .compat import local_speech as _load_local_speech
-
-        return _load_local_speech()._run(self.model_spec, pcm, rate).strip()
 
     @property
     def is_running(self) -> bool:
@@ -589,6 +708,8 @@ class ContinuousVoiceListener:
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
+        if self._ears is not None:
+            self._ears.muted = self._muted
 
     def start(
         self,
@@ -596,20 +717,10 @@ class ContinuousVoiceListener:
         device_name: str = "",
         silence_ms: int | None = None,
         on_level: Callable[[float, bool], None] | None = None,
-        on_transcribing: Callable[[], None] | None = None,
-        on_transcript: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
-        on_begin: Callable[[], None] | None = None,
-        on_partial: Callable[[str], None] | None = None,
-        on_pause: Callable[[str], None] | None = None,
-        on_resume: Callable[[], None] | None = None,
+        **heard: Callable[..., None],
     ) -> str:
-        """Listen until stopped.
-
-        With the live callbacks, `on_partial` gets the words so far while the user speaks,
-        `on_pause` the likely whole sentence at a short pause, and `on_resume` means they
-        went on after that. `on_transcript` is always the final word.
-        """
+        """Listen until stopped. `heard`: the callbacks of `Ears`."""
         import sounddevice as sd
 
         with self._lock:
@@ -624,67 +735,21 @@ class ContinuousVoiceListener:
         dev_idx = info.index if info is not None else None
         sr = info.sample_rate if info is not None else SAMPLE_RATE
         label = info.label if info is not None else "Default Microphone"
-        vad = _VADState(sample_rate=sr, silence_ms=self.silence_ms)
-        self._vad = vad
-
-        live = _LiveReader(
-            vad,
-            sr,
-            lambda pcm: self._transcribe(pcm, sr),
-            usual_ms=self.silence_ms,
-            on_begin=on_begin,
-            on_partial=on_partial,
-            on_pause=on_pause,
-            on_resume=on_resume,
-        )
-
-        def _stt_worker() -> None:
-            while True:
-                try:
-                    item = self._stt_queue.get(timeout=0.03 if live.enabled else None)
-                except queue.Empty:
-                    try:
-                        live.step()
-                    except Exception:
-                        pass  # the final transcript will report a real problem
-                    continue
-                if item is None:
-                    break
-                pcm, _rate, utterance, spoken = item
-                try:
-                    txt = live.final(utterance, spoken)
-                    if txt is None:
-                        if on_transcribing is not None:
-                            on_transcribing()
-                        txt = self._transcribe(pcm, sr)
-                    if on_transcript is not None:
-                        on_transcript(txt)
-                except Exception as exc:
-                    if on_error is not None:
-                        on_error(f"STT error: {exc}")
-
-        self._stt_thread = threading.Thread(target=_stt_worker, name="skyhover-vad-stt", daemon=True)
-        self._stt_thread.start()
+        ears = self._ears = Ears(sr, silence_ms=self.silence_ms, on_error=on_error, **heard)  # type: ignore[arg-type]
+        ears.muted = self._muted
 
         def _make_cb(is_float: bool):
             def _cb(indata, frames, time_info, status):
                 if not self._running:
                     return
                 self.frames_received += int(frames)
-                if self._muted:
-                    if vad.is_speaking or vad.progress()[1]:
-                        vad.forget()  # words from before SkyHover spoke are not an answer to it
-                    return
                 raw = indata[:, 0] if indata.ndim > 1 else indata
                 if is_float:
                     chunk = np.clip(raw.astype(np.float32) * 32767.0, -32768.0, 32767.0).astype(np.int16)
                 else:
                     chunk = raw.astype(np.int16, copy=True)
-                before = vad.progress()
-                utterance, level, speaking = vad.feed(chunk)
-                if utterance is not None:
-                    self._stt_queue.put((utterance, sr, before[0], before[1]))
-                if on_level is not None:
+                level, speaking = ears.feed(chunk)
+                if on_level is not None and not ears.muted:
                     now = time.monotonic()
                     if now - self._last_level_ts >= 0.065:
                         self._last_level_ts = now
@@ -707,7 +772,6 @@ class ContinuousVoiceListener:
                 )
                 with self._lock:
                     self._stream = stream
-                    self._is_float = is_float
                     self.sample_rate = sr
                     self.active_device_name = info.name if info is not None else label
                     self._running = True
@@ -734,7 +798,7 @@ class ContinuousVoiceListener:
                 with self._lock:
                     self._running = False
                     self._stream = None
-        self._stt_queue.put(None)
+        ears.stop()
         raise RuntimeError(f"Could not open mic '{label}' at {sr} Hz: {last_err}")
 
     def stop(self) -> None:
@@ -749,7 +813,8 @@ class ContinuousVoiceListener:
                 stream.close()
             except Exception:
                 pass
-        self._stt_queue.put(None)
+        if self._ears is not None:
+            self._ears.stop()
 
 
 class LocalSpeaker:

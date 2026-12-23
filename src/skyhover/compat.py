@@ -121,5 +121,50 @@ def local_speech():
                 ),
             },
         )
+    mod.MODELS.setdefault(ULTRA, _ultra(mod.LocalModel))
     mod.runtime_available = _speech_runtime_available
     return mod
+
+
+# Parakeet Ultra is Parakeet v3 trained further by Moondream. In our tests both heard clean speech equally
+# well, and Ultra made about 30% fewer mistakes with noise or other people talking.
+V3, ULTRA = "parakeet:v3", "parakeet:ultra"
+_unusable: set[str] = set()
+
+
+def _ultra(model_type):
+    return model_type(
+        "parakeet-tdt-0.6b-v3-ultra-int8",
+        "Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx",
+        "1024c48eabd5238be40858ec784ddd2c67ab0a5a",
+        {
+            "config.json": ("config.json", 97, "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466"),
+            "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
+            "decoder_joint-model.int8.onnx": (
+                "int8/decoder_joint-model.int8.onnx",
+                18203490,
+                "667ffde2242a560923cba6bc7f69ef03d736f8a36ca9588f2e6f9fa818cf2fc1",
+            ),
+            "encoder-model.int8.onnx": (
+                "int8/encoder-model.int8.onnx",
+                649431593,
+                "714047d70be4b612dce02e0ab2f9e0d6552f78adc421f408d154070796bc2dcf",
+            ),
+        },
+        "nemo-conformer-tdt",
+        "int8",
+    )
+
+
+def speech_model() -> str:
+    """The speech model to use now: Ultra, or v3 for as long as only that one is on this PC."""
+    mod = local_speech()
+    if ULTRA not in _unusable and (mod.installed(ULTRA) or not mod.installed(V3)):
+        return ULTRA
+    return V3
+
+
+def give_up_on(spec: str) -> bool:
+    """`spec` does not load here. True if there is another one to go on with."""
+    _unusable.add(spec)
+    return speech_model() != spec and local_speech().installed(speech_model())

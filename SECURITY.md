@@ -19,5 +19,6 @@ Only the latest version gets fixes. This is a personal project, so replies can t
 - **Watch and power mode** are off by default. They send pictures of windows to the AI service you picked without a request each time, but only from programs on your list, after a change, and never from password programs or private browser windows. What comes back is only shown, never carried out by itself.
 - **Jobs at a set time** always ask before risky steps, even if you switched that question off, and no answer means no.
 - **The wake word** keeps the microphone open. Speech is turned into text on this PC, and anything that doesn't begin with the name is dropped there.
+- **An open microphone**, on the phone or after the wake word, takes what anyone nearby says as a request. Risky steps from it always ask first, even if you switched that question off.
 - **Connectors** are programs by others that run with your rights. Add only ones you trust.
 - Only run a `SkyHover.exe` from this repository's Releases page, or one you built yourself.

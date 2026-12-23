@@ -1,5 +1,6 @@
 """Nothing private may end up in the repository. Runs on the files Git would upload."""
 
+import hashlib
 import re
 import shutil
 import subprocess
@@ -33,8 +34,13 @@ def files():
     return [name for name in out.split("\0") if name and (ROOT / name).is_file()]
 
 
+# The only model in the repository: the one Daily published, and exactly that one
+SMART_TURN = "assets/smart-turn/smart-turn-v3.2-cpu.onnx", "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
+
+
 def test_no_private_files(files):
-    assert [name for name in files if PRIVATE_FILE.search(name)] == []
+    assert [name for name in files if PRIVATE_FILE.search(name) and name != SMART_TURN[0]] == []
+    assert hashlib.sha256((ROOT / SMART_TURN[0]).read_bytes()).hexdigest() == SMART_TURN[1]
 
 
 def test_no_secrets_or_personal_details(files):

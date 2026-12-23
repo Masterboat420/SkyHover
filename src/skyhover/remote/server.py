@@ -13,12 +13,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from starlette.applications import Starlette
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..wording import closes_mic
 from . import touch as touching
 from .devices import Device, Devices, clean_name
 from .screen import Monitor, Stream, monitors
@@ -52,6 +54,8 @@ SAFE_HEADERS = {
 MAX_PHONES = 3
 MAX_WORDS = 4000
 MAX_SOUND = 16000 * 2 * 60  # one minute
+QUIET_S = 60.0  # an open microphone closes after this long without a word
+ECHO_S = 0.4  # SkyHover's own voice can still be heard in the room for a moment
 TOUCH_IDLE_S = 300.0  # control ends when the phone is put down
 CONFIRM_WAIT_S = 60.0
 
@@ -67,7 +71,10 @@ class _Phone:
         self.touch = touching.Touch()
         self.touching = False
         self.touched_at = 0.0
-        self.sound: bytearray | None = None
+        self.sound: bytearray | None = None  # one request, sent as a whole
+        self.ears: Any = None  # or an open microphone: requests end by themselves
+        self.heard_at = 0.0  # when somebody last spoke into it
+        self.speaks_until = 0.0  # SkyHover's voice plays on this phone
 
     def send(self, what: bytes | dict | None) -> None:
         """From any thread. A phone that cannot keep up is let go."""
@@ -96,6 +103,7 @@ class PhoneServer:
         on_change: Callable[[], None] = lambda: None,
         *,
         hear: Callable[[bytes], str] | None = None,
+        ears: Callable[..., Any] | None = None,  # makes a listener with `feed`, `stop` and `muted`, see voice.Ears
         hidden_windows: Callable[[], list[tuple[int, int, int, int]]] = lambda: [],
         may_touch: Callable[[], bool] = lambda: False,
         stream: Callable[..., Stream] = Stream,
@@ -106,6 +114,7 @@ class PhoneServer:
         self.devices = devices
         self._on_command, self._on_pair, self._on_change = on_command, on_pair, on_change
         self._hear, self._hidden, self._may_touch = hear, hidden_windows, may_touch
+        self._make_ears = ears
         self._make_sound = sound
         self._make_stream, self._find_monitors, self._blocked = stream, find_monitors, blocked
         self.port = 0
@@ -221,7 +230,10 @@ class PhoneServer:
 
     def speak(self, samples: Any, rate: int) -> None:
         """SkyHover's voice (float samples, one channel) on the phones that play sound."""
-        size = max(1, rate // 4)
+        size, now = max(1, rate // 4), time.monotonic()
+        for phone in self._list():
+            if phone.playing is not None and phone.playing.on:
+                phone.speaks_until = max(now, phone.speaks_until) + len(samples) / rate
         for start in range(0, len(samples), size):
             data = package(samples[start : start + size].reshape(-1, 1), rate, "sharp", VOICE)
             for phone in self._list():
@@ -262,6 +274,8 @@ class PhoneServer:
                         self._end_touch(phone)
                     if self.devices_gone(phone):
                         phone.send(None)
+                    if phone.ears is not None and time.monotonic() - phone.heard_at > QUIET_S:
+                        self._close_ears(phone, "quiet")
             await asyncio.sleep(1.0)
 
     def devices_gone(self, phone: _Phone) -> bool:
@@ -387,6 +401,7 @@ class PhoneServer:
                 task.cancel()
             phone.stream.stop()
             phone.playing.stop()
+            self._close_ears(phone)
             self._end_touch(phone, tell=False)
             with self._lock:
                 self._phones.remove(phone)
@@ -409,7 +424,9 @@ class PhoneServer:
                 if message["type"] == "websocket.disconnect":
                     return
                 if (sound := message.get("bytes")) is not None:
-                    if phone.sound is not None and len(phone.sound) + len(sound) <= MAX_SOUND:
+                    if phone.ears is not None:
+                        self._listen(phone, sound)
+                    elif phone.sound is not None and len(phone.sound) + len(sound) <= MAX_SOUND:
                         phone.sound += sound
                     continue
                 try:
@@ -460,7 +477,54 @@ class PhoneServer:
         """The monitor on the phone, which is what "this window" means there. 0 if none."""
         return phone.stream.monitor.id if phone.stream.monitor else 0
 
+    # An open microphone: the phone only sends sound, and the PC finds out where a request ends
+
+    def _open_ears(self, phone: _Phone) -> None:
+        self._close_ears(phone)
+        if self._make_ears is None:
+            return
+        phone.sound, phone.heard_at, phone.speaks_until = None, time.monotonic(), 0.0  # the page stops the voice
+        name, last = phone.device.name, [""]
+
+        def _partial(text: str) -> None:
+            if text and text != last[0]:
+                last[0] = text
+                phone.send({"t": "hearing", "text": text[:300]})
+
+        def _done(text: str) -> None:
+            last[0] = ""
+            words = text.strip()[:MAX_WORDS]
+            if not words:
+                return
+            phone.send({"t": "heard", "text": words})
+            if closes_mic(words):
+                self._close_ears(phone, "asked")
+                return
+            self._on_command("ask", {"text": words, "monitor": self._looking_at(phone), "spoken": True, "open": True}, name)
+
+        phone.ears = self._make_ears(on_transcript=_done, on_partial=_partial, on_pause=_partial)
+        phone.send({"t": "ears", "on": True})
+
+    def _close_ears(self, phone: _Phone, why: str = "") -> None:
+        ears, phone.ears = phone.ears, None
+        if ears is not None:
+            ears.stop()
+            phone.send({"t": "ears", "on": False, "why": why})
+
+    @staticmethod
+    def _listen(phone: _Phone, sound: bytes) -> None:
+        phone.ears.muted = time.monotonic() < phone.speaks_until + ECHO_S  # it must not answer itself
+        _level, speaking = phone.ears.feed(np.frombuffer(sound[: min(len(sound), 64000) // 2 * 2], np.int16))
+        if speaking or phone.ears.muted:
+            phone.heard_at = time.monotonic()
+
     async def _sound(self, phone: _Phone, do: str) -> None:
+        if do == "open":
+            self._open_ears(phone)
+            return
+        if do == "close":
+            self._close_ears(phone)
+            return
         if do == "start":
             phone.sound = bytearray()
             return

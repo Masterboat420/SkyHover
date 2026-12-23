@@ -26,7 +26,7 @@
 5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
 6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
 
-Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
+Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. The microphone that stays open needs **version 0.4.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
 
 The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
 
@@ -139,7 +139,9 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **Learns by Watching:** Say "watch me send the report", do it once, and it can repeat it without a model. If the screen has changed, a model finishes the job the same way. It notes names of buttons and what you type, never passwords, private windows or pictures.
 - **Connectors (MCP):** Add connectors once and use them with any model. They work without the mouse, so you can go on working meanwhile, and SkyHover asks before anything is changed. It can import the ones you have in Claude, Codex, Gemini, Antigravity or Cursor.
 - **Works With Screen Readers:** Speaks through NVDA or JAWS while one is running, on braille displays too. Ask "Where am I?", "What can I do here?" or "What changed?" for an instant answer.
-- **On-Device Voice Input (Parakeet V3):** Hands-free auto-VAD continuous mic (`Auto-Send`) or manual push-to-stop, transcribed 100% locally via ONNX Runtime. Automatically downloads on first launch (~660 MB, SHA-256 verified).
+- **On-Device Voice Input (Parakeet Ultra):** Hands-free auto-VAD continuous mic (`Auto-Send`) or manual push-to-stop, transcribed 100% locally via ONNX Runtime. Automatically downloads on first launch (~670 MB, SHA-256 verified). In our tests it made about 30% fewer mistakes than Parakeet V3 with noise or other people talking.
+- **Knows When You've Finished:** It weighs your words and how you say them ([Smart Turn](https://github.com/pipecat-ai/smart-turn), on your PC), so it waits while you think and answers sooner when you're done.
+- **One Request After Another:** Tap the microphone on your phone once, or say "SkyHover" at the PC, and keep talking. Each request is sent when you finish it, and waits its turn if a job is running. Say "that's all" to close the microphone. It also closes by itself, after a quiet minute on the phone and 20 seconds at the PC. Risky steps always ask first here.
 - **Starts While You Talk:** Reads your words as you speak and prepares the request at each short pause, but holds every action until you finish. Only opening an app or scrolling may happen sooner.
 - **Opens Apps by the Name You Say:** Matches installed apps ("fusion three sixty" opens Autodesk Fusion). If nothing matches, the model looks for it on screen.
 - **Sticks With a Job:** Keeps the goal, a plan and the conversation, works through every step, and understands "yep, keep going". With **Memory on** (in the island), it can carry on after you close and reopen it.
@@ -260,7 +262,9 @@ The screen cache is never written to disk. Its text is sent to the model you pic
 
 **Watch and power mode** send a picture of the window you are working in to the AI service you picked, without a request each time. That happens only in programs you put on the list, after something changed, and up to your daily limit. Password programs, private browser windows and windows with a detected password field are never looked at. Pictures are not kept on your PC. `usage.json` holds only numbers.
 
-**The wake word** keeps the microphone open while it is on, and the pill shows it. What is said nearby is turned into text on your PC, and dropped right away unless it begins with SkyHover's name.
+**The wake word** keeps the microphone open while it is on, and the pill shows it. What is said nearby is turned into text on your PC, and dropped right away unless it begins with SkyHover's name. After the name, the microphone listens on until nobody has spoken for 20 seconds, and what is said in that time counts as a request, so the words go to the AI service you picked.
+
+**The phone's open microphone** works the same way until you tap it off, lock the phone, leave the page, or nobody has spoken for a minute. The sound goes to your PC only.
 
 **Undo** keeps copies of documents you had open during a job in `.skyhover\undo`, for up to 7 days. **Connectors** run on your PC with your rights, and their keys are stored as plain text in `connectors.json`. Both can be switched off in Settings.
 

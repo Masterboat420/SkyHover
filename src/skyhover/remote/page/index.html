@@ -37,8 +37,11 @@
         <button id="way" class="chip"></button>
         <button id="ears" class="chip" hidden></button>
         <button id="tongue" class="chip" hidden></button>
+        <button id="power" class="chip" aria-pressed="false"></button>
+        <button id="restart" class="chip"></button>
         <button id="hide" class="chip" aria-label="Close">✕</button>
       </div>
+      <div id="waiting" hidden></div>
       <div id="chat" role="log"></div>
     </div>
 
@@ -46,6 +49,7 @@
       <strong id="question-title"></strong>
       <p id="question-text"></p>
       <small id="question-reason"></small>
+      <div id="choices" hidden></div>
       <div class="two"><button id="no"></button><button id="yes" class="go"></button></div>
     </div>
 

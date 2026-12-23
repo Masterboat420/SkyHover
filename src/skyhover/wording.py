@@ -29,6 +29,8 @@ _EN_FR: dict[str, tuple[str, str]] = {
     "welcome": ("Welcome to SkyHover. To use it by voice, without seeing the screen, press F2.",
                 "Bienvenue dans SkyHover. Pour l'utiliser par la voix, sans voir l'écran, appuie sur F2."),
     "watching": ("I'm watching. Do it the way you always do, and say done at the end.", "Je regarde. Fais-le comme d'habitude, et dis fini à la fin."),
+    "which_one": ("Which one do you mean?", "Lequel veux-tu dire ?"),
+    "say_number": ("Say a number, or none of these.", "Dis un numéro, ou aucun."),
     "need_mouse": ("The rest of this needs the mouse and keyboard. Is now a good time?", "Pour la suite, il me faut la souris et le clavier. C'est un bon moment ?"),
     "use_tool": ("May I use {what}?", "Est-ce que je peux utiliser {what} ?"),
     "use_app": ("May I use {app} for this job?", "Est-ce que je peux utiliser {app} pour ça ?"),

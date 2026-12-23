@@ -242,7 +242,7 @@ def test_requests_answers_and_stop_are_passed_on(remote):
         ws.send_json({"t": "ask", "text": "still here"})
         _until_true(lambda: len(remote.commands) == 6)
     assert remote.commands == [
-        ("ask", {"text": "open mail", "monitor": 1}, "Fold"), ("answer", {"id": 3, "yes": True}, "Fold"), ("answer", {"id": 4, "yes": False}, "Fold"),
+        ("ask", {"text": "open mail", "monitor": 1}, "Fold"), ("answer", {"id": 3, "yes": True, "pick": -1}, "Fold"), ("answer", {"id": 4, "yes": False, "pick": -1}, "Fold"),
         ("stop", {}, "Fold"), ("resume", {"text": "go on"}, "Fold"), ("ask", {"text": "still here", "monitor": 1}, "Fold"),
     ]  # fmt: skip
 

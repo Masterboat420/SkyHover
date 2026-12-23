@@ -443,7 +443,13 @@ class PhoneServer:
             self._end_touch(phone)
             self._on_command("resume", {"text": str(data.get("text") or "")[:MAX_WORDS]}, name)
         elif kind == "answer":
-            self._on_command("answer", {"id": int(data["id"]), "yes": data.get("yes") is True}, name)
+            self._on_command("answer", {"id": int(data["id"]), "yes": data.get("yes") is True, "pick": int(data.get("pick", -1))}, name)
+        elif kind == "unlist":
+            self._on_command("unlist", {"id": int(data["id"])}, name)
+        elif kind == "power":
+            self._on_command("power", {"on": data.get("on") is True}, name)
+        elif kind in ("go", "restart"):
+            self._on_command(kind, {}, name)
         elif kind == "listen":
             phone.playing.show(data.get("on") is True, str(data.get("how")))
         elif kind == "sound":

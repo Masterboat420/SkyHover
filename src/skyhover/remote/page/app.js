@@ -366,7 +366,7 @@ $("stop").onclick = () => say("stop");
 $("resume").onclick = () => say("resume");
 $("yes").onclick = () => answer(true);
 $("no").onclick = () => answer(false);
-function answer(yes) { if (facts.question) { say("answer", { id: facts.question.id, yes }); show($("question"), false); } }
+function answer(yes, pick = -1) { if (facts.question) { say("answer", { id: facts.question.id, yes, pick }); show($("question"), false); } }
 $("control").onclick = () => {
   if (!facts.may_touch) return tell("Touch is off. On your PC, open Settings > Phone and switch on \u201cLet phones use the mouse and keyboard\u201d.");
   if (!facts.touching) tell(way === "touch" ? "Tap to click. Slide to scroll. Hold for a right click." : "Slide to move the pointer. Tap to click. Two fingers scroll.");
@@ -569,6 +569,41 @@ function renderOptions() {
   $("monitor").textContent = `Screen ${at + 1} of ${facts.monitors.length}`;
 }
 
+// What waits its turn, power mode and starting again
+let listed = "", sure = 0;
+function renderRoutine() {
+  $("power").textContent = facts.power ? "Power: on" : "Power: off";
+  $("power").setAttribute("aria-pressed", String(Boolean(facts.power)));
+  if (!sure) $("restart").textContent = "Restart";
+  const jobs = facts.waiting || [], key = JSON.stringify([jobs, facts.held]);
+  show($("waiting"), jobs.length > 0);
+  if (key === listed) return;
+  listed = key;
+  const rows = jobs.map(({ id, text }, n) => {
+    const row = document.createElement("div"), name = document.createElement("span"), gone = document.createElement("button");
+    name.textContent = `${n + 1}. ${text}`;
+    gone.textContent = "✕";
+    gone.setAttribute("aria-label", `Remove: ${text}`);
+    gone.onclick = () => say("unlist", { id });
+    row.append(name, gone);
+    return row;
+  });
+  const title = document.createElement("strong");
+  title.textContent = `${jobs.length} waiting`;
+  const go = document.createElement("button");
+  go.textContent = "Go on";
+  go.className = "go";
+  go.onclick = () => say("go");
+  $("waiting").replaceChildren(title, ...rows, ...(facts.held ? [go] : []));
+}
+$("power").onclick = () => say("power", { on: !facts.power });
+$("restart").onclick = () => { // twice, as it ends the job in hand
+  clearTimeout(sure);
+  if ($("restart").textContent === "Sure?") { sure = 0; say("restart"); tell("Restarting SkyHover\u2026"); renderRoutine(); return; }
+  $("restart").textContent = "Sure?";
+  sure = setTimeout(() => { sure = 0; renderRoutine(); }, 4000);
+};
+
 let asked = 0, warned = "";
 function render() {
   const f = facts, q = f.question;
@@ -586,6 +621,15 @@ function render() {
     $("question-reason").textContent = q.reason;
     $("yes").textContent = q.yes;
     $("no").textContent = q.no;
+    const options = q.options || [];
+    show($("yes"), !options.length);
+    show($("choices"), options.length > 0);
+    if (q.id !== asked) $("choices").replaceChildren(...options.map((name, n) => {
+      const b = document.createElement("button");
+      b.textContent = `${n + 1}   ${name}`;
+      b.onclick = () => answer(true, n);
+      return b;
+    }));
     if (q.id !== asked) { asked = q.id; toggleLog(false); toggleAsk(false); show($("toast"), false); navigator.vibrate?.([60, 60, 60]); }
   }
   $("control").setAttribute("aria-pressed", String(f.touching));
@@ -599,6 +643,7 @@ function render() {
   if (f.blocked !== warned) { if (why && (f.blocked === "locked" || f.touching)) tell(why, true, 9000); warned = f.blocked; }
   renderChat();
   renderOptions();
+  renderRoutine();
 }
 
 renderOptions();

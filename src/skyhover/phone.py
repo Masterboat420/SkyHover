@@ -101,7 +101,7 @@ class PhoneLink(QObject):
         w.new_app_combo.currentIndexChanged.connect(lambda: ui._save(ask_new_app=str(w.new_app_combo.currentData())))
         w.add_phone_btn.clicked.connect(self.show_code)
         w.phone_link_btn.clicked.connect(self._on_fix)
-        self.server.publish(running=False, paused=False, question=None, chat=[], blocked="")
+        self.server.publish(running=False, paused=False, question=None, chat=[], blocked="", waiting=[], held=False, power=False)
         self.refresh()
 
     # On and off --------------------------------------------------------------------------------
@@ -263,7 +263,19 @@ class PhoneLink(QObject):
             engine.give_back(data["text"])
         elif kind == "answer":
             if self._question is not None and data["id"] == self._question["id"]:
-                ui.island.decide(data["yes"])
+                if ui.island.choosing:
+                    ui.island.choose(data["pick"] if 0 <= data.get("pick", -1) < ui.island.choosing else -1)
+                else:
+                    ui.island.decide(data["yes"])
+        elif kind == "unlist":
+            ui.routine.list.remove(data["id"])
+        elif kind == "go":
+            ui.routine.go()
+        elif kind == "power":
+            ui.routine.set_power(data["on"])
+        elif kind == "restart":
+            self._add("skyhover", "Restarting. This page comes back by itself in a moment.")
+            QTimer.singleShot(700, ui.restart)
         elif kind == "ask":
             text = data["text"]
             if engine.paused:
@@ -271,19 +283,26 @@ class PhoneLink(QObject):
                 engine.give_back(text)
             elif ui.island.confirming:
                 self._add("skyhover", "There is a question to answer first." if self._question else "Something needs an answer at the PC first.")
-            elif engine.is_running:
-                self._add("skyhover", "I'm still working on the last request. Stop it first, or wait until it's done.")
             elif text.startswith("/"):
                 self._add("skyhover", "Commands that start with / only work at the PC.")
             elif not ui.settings.setup_done:
                 self._add("skyhover", "Finish setting up SkyHover at the PC first.")
             else:
+                self._add("you", text)
                 ui.submit(text, remote=True, display=int(data.get("monitor") or 0), spoken=data.get("spoken") is True, also=data.get("also") or ())
-                if not engine.is_running and not ui.island.confirming:
-                    self._add("you", text)
+                if not engine.is_running and not ui.island.confirming and self._chat[-1]["who"] == "you":  # nothing answered yet
                     self._add("skyhover", "That was done at the PC.")
 
     # To the phone ----------------------------------------------------------------------------------
+
+    def show_routine(self) -> None:
+        """The jobs that wait, and whether power mode is on."""
+        routine = getattr(self.ui, "routine", None)
+        if routine is not None:
+            self.server.publish(
+                waiting=[{"id": w.id, "text": w.text[:200]} for w in routine.list.items], held=bool(routine.held and routine.list.items),
+                power=self.ui.engine.power,
+            )  # fmt: skip
 
     def _add(self, who: str, text: str, bad: bool = False) -> None:
         if self._chat and self._chat[-1]["text"] == text and self._chat[-1]["who"].startswith(who):
@@ -294,14 +313,15 @@ class PhoneLink(QObject):
     def note(self, text: str, bad: bool = False) -> None:
         self._add("skyhover", text, bad)
 
-    def question(self, title: str = "", text: str = "", reason: str = "", yes: str = "", no: str = "") -> None:
-        """An open yes-or-no question, or none."""
+    def question(self, title: str = "", text: str = "", reason: str = "", yes: str = "", no: str = "", options: list[str] | None = None) -> None:
+        """An open question, or none. With `options` it is a choice, otherwise yes or no."""
         if not title:
             self._question = None
         else:
             self._questions += 1
             self._question = {
                 "id": self._questions, "title": title, "text": text[:1500], "reason": reason[:1].upper() + reason[1:], "yes": yes, "no": no,
+                "options": [label[:80] or f"Number {n}" for n, label in enumerate(options or (), 1)],
             }  # fmt: skip
         self.server.publish(question=self._question)
         self.server.hurry()

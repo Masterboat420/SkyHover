@@ -180,11 +180,14 @@ class SettingsWindow(QWidget):
         self.sections: dict[str, int] = {}
         self._models()
         self._behaviour()
+        self._jobs()
+        self._watch()
         self._voice()
         self._phone()
         self._connectors()
         self._privacy()
         self._workflows()
+        self._usage()
         self._activity()
         self._keys()
         self.nav.currentRowChanged.connect(self._show_page)
@@ -211,7 +214,7 @@ class SettingsWindow(QWidget):
         for i, name in enumerate(self._icons):
             self.nav.item(i).setIcon(icon(name, 18, "#ffffff" if i == index else SOFT))
 
-    _icons: tuple[str, ...] = ("helper", "cursor", "mic", "phone", "plug", "brain", "replay", "list", "key")
+    _icons: tuple[str, ...] = ("helper", "cursor", "clock", "eye", "mic", "phone", "plug", "brain", "replay", "chart", "list", "key")
 
     def _page(self, title: str, *, scroll: bool = True) -> QVBoxLayout:
         body = QWidget()
@@ -319,6 +322,16 @@ class SettingsWindow(QWidget):
             "Asks before deleting, closing, sending and similar steps. When off, most of them just happen.",
             self.safety_switch,
         )
+        self.screen_combo = Combo("Show me on the screen", 290)
+        for label, value in (("When it isn't sure", "unsure"), ("Before every change", "always"), ("Never", "never")):
+            self.screen_combo.addItem(label, value)
+        g.row(
+            "Show me on the screen",
+            "Rings what it means and asks, for example when two things have the same name. Clicks still reach your program.",
+            self.screen_combo,
+        )
+        self.start_switch = Switch(name="Start with Windows")
+        self.start_row = g.row("Start with Windows", "Opens quietly after you sign in, with the microphone off.", self.start_switch)
         col.addWidget(g)
         g = Group()
         self.vision_combo = Combo("How it reads the screen", 290)
@@ -357,6 +370,105 @@ class SettingsWindow(QWidget):
         col.addWidget(g)
         col.addStretch()
 
+    @staticmethod
+    def _rows_card() -> tuple[QFrame, QVBoxLayout]:
+        """A white card whose rows change while the window is open."""
+        card = QFrame()
+        card.setObjectName("group")
+        box = QVBoxLayout(card)
+        box.setContentsMargins(16, 3, 16, 3)
+        box.setSpacing(0)
+        return card, box
+
+    def _jobs(self) -> None:
+        col = self._page("Jobs")
+        col.addWidget(self._heading("Waiting"))
+        self.waiting_card, self.waiting_box = self._rows_card()
+        col.addWidget(self.waiting_card)
+        self.waiting_note = note("Ask for something while SkyHover is busy, and it waits its turn here.")
+        col.addWidget(self.waiting_note)
+        self.go_list_btn = button("Go on with the list", "go")
+        row = QHBoxLayout()
+        row.addWidget(self.go_list_btn)
+        row.addStretch()
+        col.addLayout(row)
+        col.addWidget(self._heading("At a set time"))
+        self.plans_card, self.plans_box = self._rows_card()
+        col.addWidget(self.plans_card)
+        g = Group()
+        self.plan_edit = QLineEdit()
+        self.plan_edit.setFont(font(14))
+        self.plan_edit.setPlaceholderText("Every Friday at 4, make the weekly report")
+        self.plan_edit.setMinimumWidth(330)
+        self.add_plan_btn = button("Add", "go")
+        self.plan_row = g.row("Add one", "Or just say it.", self.plan_edit, self.add_plan_btn)
+        col.addWidget(g)
+        col.addWidget(note(
+            "Look-ups on the web run in the background. Everything else needs the mouse, so it waits until you have stepped away, or asks. "
+            "The PC has to be on and unlocked. Risky steps still need your yes, and no answer means no."
+        ))  # fmt: skip
+        col.addStretch()
+
+    def _watch(self) -> None:
+        col = self._page("Watch")
+        col.addWidget(note(
+            "SkyHover can point out a mistake before you ask, such as a wrong label or a sum that is off. Your PC does the watching. "
+            "Only when something changed and you pause does your AI service get one picture of that window.", 14
+        ))  # fmt: skip
+        g = Group()
+        self.watch_switch = Switch(name="Watch my work")
+        g.row("Watch my work", "Shows one quiet line on the pill. It changes nothing by itself.", self.watch_switch)
+        self.watch_edit = QLineEdit()
+        self.watch_edit.setFont(font(14))
+        self.watch_edit.setPlaceholderText("qgis, excel")
+        self.watch_edit.setFixedWidth(230)
+        self.watch_add_btn = button("Add the last one I used")
+        g.row("Only in these programs", "Password programs and private browser windows are never looked at.", self.watch_edit, self.watch_add_btn)
+        self.watch_combo = Combo("Model that watches", 290)
+        g.row("Model that watches", "Small models use less, but miss more.", self.watch_combo)
+        col.addWidget(g)
+        col.addWidget(self._heading("Power mode"))
+        g = Group()
+        self.power_switch = Switch(name="Power mode")
+        self.power_row = g.row(
+            "Power mode",
+            "Answers sooner, because a picture goes along with every request. In the programs above, it looks within seconds and checks "
+            "twice before it says something. Uses much more.",
+            self.power_switch,
+        )
+        self.power_combo = Combo("Model in power mode", 290)
+        g.row("Model in power mode", "", self.power_combo)
+        self.power_time_combo = Combo("Ends after", 290)
+        for minutes in (15, 30, 60, 120):
+            self.power_time_combo.addItem(f"{minutes} minutes" if minutes < 60 else f"{minutes // 60} hour{'s' if minutes > 60 else ''}", minutes)
+        g.row("Ends after", "Also at your daily limit, and when you step away for 5 minutes.", self.power_time_combo)
+        col.addWidget(g)
+        col.addStretch()
+
+    def _usage(self) -> None:
+        col = self._page("Usage")
+        g = Group()
+        self.today_row = g.row("Today", "Nothing yet")
+        self.week_row = g.row("Last 7 days", "Nothing yet")
+        self.limit_combo = Combo("Daily limit for what it does by itself", 230)
+        for label, value in (("50 requests", 50), ("200 requests", 200), ("500 requests", 500), ("1,500 requests", 1500), ("No limit", 0)):
+            self.limit_combo.addItem(label, value)
+        self.limit_row = g.row("Daily limit for what it does by itself", "For watching, power mode and scheduled jobs. What you ask for always runs.", self.limit_combo)
+        col.addWidget(g)
+        col.addWidget(self._heading("Last 7 days, by model"))
+        self.usage_card, self.usage_box = self._rows_card()
+        col.addWidget(self.usage_card)
+        col.addWidget(note(
+            "Counted on this PC. Only numbers are kept, never what was asked. With a plan such as Claude Pro or Google AI, you don't pay the list "
+            "price: requests count towards the plan's limits, and those services don't say by how much."
+        ))  # fmt: skip
+        self.clear_usage_btn = button("Start counting again")
+        row = QHBoxLayout()
+        row.addWidget(self.clear_usage_btn)
+        row.addStretch()
+        col.addLayout(row)
+        col.addStretch()
+
     def _voice(self) -> None:
         col = self._page("Voice")
         g = Group()
@@ -374,6 +486,13 @@ class SettingsWindow(QWidget):
             "Thinks ahead at each short pause, but only acts once you finish. Opening an app or scrolling may happen "
             "sooner. Faster, and uses more of your plan.",
             self.ahead_switch,
+        )
+        self.wake_switch = Switch(name="Wake it by name")
+        self.wake_teach_btn = button("Teach it my voice")
+        self.wake_row = g.row(
+            "Wake it by name (trial)",
+            "Say \u201cSkyHover\u201d and then what you want. It listens on this PC all the time, and sends nothing until it hears its name.",
+            self.wake_teach_btn, self.wake_switch,
         )
         self.refresh_mic_btn = button("Refresh list")
         self.test_mic_btn = button("Test")

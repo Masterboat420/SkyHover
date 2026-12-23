@@ -98,6 +98,7 @@ class SkyHoverSettings:
     keep_way_back: bool = True  # list the user's folders and copy the open document before a job, for undo
     check_results: str = "auto"  # look at the result before saying done: "auto" (bigger jobs) | "always" | "never"
     ask_new_app: str = "phone"  # ask before a job uses another program: "phone" (jobs from the phone) | "always" | "never"
+    ask_on_screen: str = "unsure"  # show what is meant and ask: "unsure" (when it is not clear) | "always" (every change) | "never"
     background_app: str = ""
     vision_mode: str = "auto"  # auto (UIA fast path + vision fallback) | always
     mic_device: str = ""  # "" = auto Windows WASAPI default
@@ -114,6 +115,14 @@ class SkyHoverSettings:
     hard_model: str = "claude-code:opus"  # takes over demanding jobs; "" = always the main model
     step_pace: dict[str, float] = field(default_factory=dict)  # seconds per plan step, by model, for estimates
     max_helpers: int = 3  # helpers the main model may run at once
+    auto_limit: int = 200  # requests a day SkyHover may make by itself (watching, schedules); 0 = no limit
+    watch_on: bool = False  # point out mistakes in the programs below, without being asked
+    watch_apps: list[str] = field(default_factory=list)
+    watch_model: str = ""  # "" = the main model
+    power_model: str = ""  # "" = the model for demanding jobs
+    power_minutes: int = 30  # power mode ends by itself after this long
+    wake_word: bool = False  # listen for the name, on this PC only
+    wake_heard: list[str] = field(default_factory=list)  # how the speech model writes the name when this user says it
     phone_control: bool = False  # the phone page, on the user's own Tailscale network
     phone_touch: bool = False  # phones may also use the mouse and keyboard
     hide_from_recordings: bool = False  # Windows then treats SkyHover as protected, which stops NVIDIA recording

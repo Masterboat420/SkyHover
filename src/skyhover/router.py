@@ -14,10 +14,11 @@ from pathlib import Path
 
 from freefall.providers.base import Message
 
+from . import usage
 from .config import SkyHoverSettings
-from .providers import resolve_provider
+from .providers import is_warm_cli_provider, resolve_provider
 from .providers.antigravity import find_agy
-from .providers.claude_code import find_claude
+from .providers.claude_code import LEAN, find_claude
 
 _BG_PREFIX_RE = re.compile(
     r"^\s*(?:/bg|in\s+the\s+background[,]?|background\s+(?:agent|sub[- ]?agent)[,:]?|sub[- ]?agent[:,]?)\s+(.+?)\s*$",
@@ -168,6 +169,8 @@ async def run_background_subagent(
                 line = line.strip()
                 if line.startswith("{"):
                     data = json.loads(line)
+                    used = data.get("usage") or {}
+                    usage.record(provider_spec, sent=used.get("input_tokens"), written=used.get("output_tokens"))
                     resp = str(data.get("response") or "").strip()
                     if resp:
                         return resp[:1800]
@@ -208,6 +211,7 @@ async def run_background_subagent(
             "--settings",
             '{"disableAllHooks": true}',
             "--no-session-persistence",
+            *LEAN,
         ]
         tmp_dir = Path(tempfile.mkdtemp(prefix="skyhover_claude_bg_"))
         proc = None
@@ -229,6 +233,11 @@ async def run_background_subagent(
                 line = line.strip()
                 if line.startswith("{"):
                     data = json.loads(line)
+                    used = data.get("usage") or {}
+                    usage.record(
+                        provider_spec, written=used.get("output_tokens"), price=data.get("total_cost_usd"),
+                        sent=sum(int(used.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
+                    )  # fmt: skip
                     resp = str(data.get("result") or "").strip()
                     if resp:
                         return resp[:1800]
@@ -254,4 +263,6 @@ async def run_background_subagent(
         max_tokens=400,
     ):
         chunks.append(ch)
+    if not is_warm_cli_provider(provider_spec):
+        usage.record_timing(provider)
     return "".join(chunks).strip()[:1800]

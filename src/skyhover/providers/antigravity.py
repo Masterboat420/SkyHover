@@ -23,6 +23,7 @@ from typing import AsyncIterator, Sequence
 from freefall.commands import PIXELS
 from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
+from .. import usage
 from ..screen_cache import TEXT_MARKER
 from ._drain import DrainMixin
 
@@ -179,6 +180,12 @@ class _WarmAgySession(DrainMixin):
         self.seq = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self.lock = asyncio.Lock()
+
+    def count(self, event: dict) -> bool:
+        """Note what a finished reply used. True, as `event` is the end of a reply."""
+        used = (event.get("result") or {}).get("usage") or {}
+        usage.record(f"{VENDOR}:{self.model}", sent=used.get("input_tokens"), written=used.get("output_tokens"))
+        return True
 
     def is_alive(self, loop: asyncio.AbstractEventLoop) -> bool:
         return (
@@ -367,6 +374,7 @@ class AntigravityProvider:
                 except ValueError:
                     continue
                 if ev.get("event") == "result":
+                    sess.count(ev)
                     sess.turns += 1
                     break
 
@@ -475,11 +483,12 @@ class AntigravityProvider:
                                     yield clean
                     elif kind == "result":
                         turn_completed = True
+                        sess.count(ev)
                         res = ev.get("result") or {}
-                        usage = res.get("usage") or {}
-                        if usage:
-                            self.timing.input_tokens = usage.get("input_tokens")
-                            self.timing.output_tokens = usage.get("output_tokens")
+                        used = res.get("usage") or {}
+                        if used:
+                            self.timing.input_tokens = used.get("input_tokens")
+                            self.timing.output_tokens = used.get("output_tokens")
                         status = str(res.get("status") or "").upper()
                         if status and status != "SUCCESS":
                             result_error = str(res.get("error") or f"agy returned status {status}")
@@ -516,8 +525,10 @@ class AntigravityProvider:
                     elif (self.keep_warm or self.unwanted) and sess.proc is not None and sess.proc.returncode is None:
                         if include_system and has_system_msg:
                             sess.grammar_sent = True
-                        sess.start_drain(lambda ev: ev.get("event") == "result")
+                        sess.start_drain(lambda ev: ev.get("event") == "result" and sess.count(ev))
                     else:
+                        if sent:  # cut off, so the numbers never came
+                            usage.record_timing(self)
                         await sess.close()
                 if image_path is not None:
                     try:
@@ -606,10 +617,11 @@ class AntigravityProvider:
                                 yield clean
                 elif kind == "result":
                     res = ev.get("result") or {}
-                    usage = res.get("usage") or {}
-                    if usage:
-                        self.timing.input_tokens = usage.get("input_tokens")
-                        self.timing.output_tokens = usage.get("output_tokens")
+                    used = res.get("usage") or {}
+                    if used:
+                        self.timing.input_tokens = used.get("input_tokens")
+                        self.timing.output_tokens = used.get("output_tokens")
+                    usage.record_timing(self)
                     status = str(res.get("status") or "").upper()
                     if status and status != "SUCCESS":
                         result_error = str(res.get("error") or f"agy returned status {status}")

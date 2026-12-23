@@ -32,12 +32,17 @@ from typing import AsyncIterator, Sequence
 from freefall.commands import PIXELS
 from freefall.providers.base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
+from .. import usage
 from ._drain import DrainMixin
 from .antigravity import _FenceStripper, _has_uia_elements, strip_code_fences
 
 DEFAULT_MODEL = "sonnet"
 VENDOR = "claude-code"
 MAX_SESSION_TURNS = 20
+# Otherwise Claude Code adds the instructions of every connector in the user's Claude account to each
+# request, many times the size of the request itself. SkyHover has its own connectors, and with no tools
+# allowed those could not be used anyway.
+LEAN = ("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands")
 
 
 def find_claude(env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -132,8 +137,21 @@ class _WarmClaudeSession(DrainMixin):
         self.proc: asyncio.subprocess.Process | None = None
         self.turns = 0
         self.grammar_sent = False
+        self.price_so_far = 0.0  # Claude Code reports a running total for the session
         self._loop: asyncio.AbstractEventLoop | None = None
         self.lock = asyncio.Lock()
+
+    def count(self, result: dict) -> bool:
+        """Note what a finished reply used. True, as `result` is the end of a reply."""
+        used = result.get("usage") or {}
+        total = float(result.get("total_cost_usd") or 0.0)
+        price, self.price_so_far = total - self.price_so_far, total
+        usage.record(
+            f"{VENDOR}:{self.model}",
+            sent=sum(int(used.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
+            written=used.get("output_tokens"), price=price,
+        )  # fmt: skip
+        return True
 
     def is_alive(self, loop: asyncio.AbstractEventLoop) -> bool:
         return (
@@ -164,6 +182,7 @@ class _WarmClaudeSession(DrainMixin):
             "--tools",
             "",
             "--no-session-persistence",
+            *LEAN,
             # The user's own hooks can add seconds to every start, and with no tools there is nothing to guard.
             "--settings",
             '{"disableAllHooks": true}',
@@ -179,6 +198,7 @@ class _WarmClaudeSession(DrainMixin):
         )
         self._loop = loop
         self.turns = 0
+        self.price_so_far = 0.0
         self.grammar_sent = False
 
     async def close(self) -> None:
@@ -312,6 +332,7 @@ class ClaudeCodeProvider:
                 except ValueError:
                     continue
                 if ev.get("type") == "result":
+                    sess.count(ev)
                     sess.turns += 1
                     break
 
@@ -399,9 +420,9 @@ class ClaudeCodeProvider:
                         inner_ev = ev.get("event") or {}
                         if inner_ev.get("type") == "message_delta":
                             stop_reason = (inner_ev.get("delta") or {}).get("stop_reason")
-                            usage = inner_ev.get("usage") or {}
-                            self.timing.input_tokens = usage.get("input_tokens", self.timing.input_tokens)
-                            self.timing.output_tokens = usage.get("output_tokens", self.timing.output_tokens)
+                            used = inner_ev.get("usage") or {}
+                            self.timing.input_tokens = used.get("input_tokens", self.timing.input_tokens)
+                            self.timing.output_tokens = used.get("output_tokens", self.timing.output_tokens)
                         elif inner_ev.get("type") == "message_stop" and saw_partial and stop_reason == "end_turn":
                             # The whole reply is here. The CLI now spends 1-2 s on a summary before its
                             # result event; the session reads that in the background.
@@ -431,10 +452,11 @@ class ClaudeCodeProvider:
                                         yield clean
                     elif ev_type == "result":
                         turn_completed = True
-                        usage = ev.get("usage") or {}
-                        if usage:
-                            self.timing.input_tokens = usage.get("input_tokens")
-                            self.timing.output_tokens = usage.get("output_tokens")
+                        sess.count(ev)
+                        used = ev.get("usage") or {}
+                        if used:
+                            self.timing.input_tokens = used.get("input_tokens")
+                            self.timing.output_tokens = used.get("output_tokens")
                         if ev.get("is_error"):
                             result_error = str(ev.get("result") or ev.get("error") or "Claude Code returned an error")
                         elif isinstance(ev.get("result"), str):
@@ -470,6 +492,7 @@ class ClaudeCodeProvider:
                     elif self.unwanted:
                         # Finishing the reply and its summary takes 2 s or more; a new process is
                         # ready in about half a second, while the user is still talking.
+                        usage.record_timing(self)
                         if sess.proc is not None and sess.proc.returncode is None:
                             sess.proc.kill()
                         await sess.close()
@@ -478,6 +501,8 @@ class ClaudeCodeProvider:
                     elif (reply_complete or self.keep_warm) and sess.proc is not None and sess.proc.returncode is None:
                         if include_system and has_system_msg:
                             sess.grammar_sent = True
-                        sess.start_drain(lambda ev: ev.get("type") == "result")
+                        sess.start_drain(lambda ev: ev.get("type") == "result" and sess.count(ev))
                     else:
+                        if sent:  # cut off, so the numbers never came
+                            usage.record_timing(self)
                         await sess.close()

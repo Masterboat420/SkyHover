@@ -40,7 +40,7 @@ class HeldRun:
             return lambda *args: self._kept.append(lambda: getattr(self.target(), name)(*args))
 
         self.target: Callable[[], Any] = lambda: None
-        self.callbacks = callbacks_type(**{f.name: _keep(f.name) for f in fields(callbacks_type) if f.name != "on_approval"})
+        self.callbacks = callbacks_type(**{f.name: _keep(f.name) for f in fields(callbacks_type) if f.name not in ("on_approval", "on_choice")})
 
     def keep(self, action: Callable[[], None]) -> None:
         self._kept.append(action)

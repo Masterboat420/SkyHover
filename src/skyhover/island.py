@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from .formation import Flight, FormationView
 from .pace import Pace
+from .rings import clear_spot
 from .theme import (
     ACCENT,
     ACCENT_TEXT,
@@ -61,6 +62,8 @@ CANVAS = QSize(840, 470)
 TOP = 26  # room for the shadow above the panel
 TICK_MS = 1100
 CONFIRM_S = 30
+CHOOSE_S = 60
+NOBODY = -2  # a choice that ran out of time
 CELL = 8  # the desktop behind the glass is kept at an eighth of its size
 
 STYLE = f"""
@@ -294,6 +297,9 @@ class Island(QWidget):
     settings_clicked = Signal()
     memory_clicked = Signal()
     decided = Signal(bool)
+    remark_answered = Signal(str)  # "show" | "fix" | "wrong" | "close"
+    power_clicked = Signal()
+    chosen = Signal(int)  # which of several things on the screen: from 0, or -1 for none of them
     moved = Signal(int, int)
 
     def __init__(self) -> None:
@@ -314,6 +320,13 @@ class Island(QWidget):
         self.expanded = False
         self.pace = Pace()
         self.timed_out = False
+        self.remark = ""  # something looks off in the user's own work
+        self.waiting = 0  # jobs in the list
+        self._ears_on = False
+        self.power = ""  # what power mode has used so far, while it is on
+        self._on_silence = False  # what no answer means
+        self.choosing = 0  # how many things there are to choose from, while asking
+        self._home: QPoint | None = None  # where it goes back to after making room
         self.paused = self.watching = False
         self.phone = ""
         self._note = ("", INK)
@@ -335,6 +348,8 @@ class Island(QWidget):
             "work": self._build_work(),
             "teach": self._build_teach(),
             "confirm": self._build_confirm(),
+            "choose": self._build_choose(),
+            "remark": self._build_remark(),
             "result": self._build_result(),
             "tick": self._build_tick(),
         }
@@ -354,6 +369,9 @@ class Island(QWidget):
         self._result_timer = QTimer(self)
         self._result_timer.setSingleShot(True)
         self._result_timer.timeout.connect(self.clear_result)
+        self._remark_timer = QTimer(self)
+        self._remark_timer.setSingleShot(True)
+        self._remark_timer.timeout.connect(self._remark_over)
         self._confirm_timer = QTimer(self)
         self._confirm_timer.setInterval(100)
         self._confirm_timer.timeout.connect(self._confirm_tick)
@@ -420,6 +438,10 @@ class Island(QWidget):
         self.memory_btn.setToolTip("Remember past tasks and the job in hand, even after closing SkyHover. Click to switch.")
         self.memory_btn.clicked.connect(self.memory_clicked)
         foot.addWidget(self.memory_btn)
+        self.power_btn = _button("Power off", "link", 13)
+        self.power_btn.setToolTip("Power mode answers sooner and watches closely. It uses more, and ends by itself. Click to switch.")
+        self.power_btn.clicked.connect(self.power_clicked)
+        foot.addWidget(self.power_btn)
         foot.addStretch()
         foot.addWidget(more)
         col.addLayout(foot)
@@ -464,11 +486,19 @@ class Island(QWidget):
         self.phone_tag.setStyleSheet(f"color: {WARN};")
         self.phone_tag.hide()
         top.addWidget(self.phone_tag)
+        self.count_label = QLabel()
+        self.count_label.setFont(font(13, MEDIUM))
+        self.count_label.setStyleSheet(f"color: {ACCENT_TEXT};")
+        self.count_label.hide()
+        top.addWidget(self.count_label)
         self.time_label = QLabel()
         self.time_label.setFont(font(13.5, MEDIUM))
         self.time_label.setStyleSheet(f"color: {SOFT};")
         self.time_label.setToolTip("Time so far, and an estimate from how long the finished steps took")
         top.addWidget(self.time_label)
+        self.add_btn = _tool("plus", "Add another job. It waits its turn.", 20)
+        self.add_btn.clicked.connect(self.ask_requested)
+        top.addWidget(self.add_btn)
         self.expand_btn = _tool("down", "Show the flight path", 22)
         self.expand_btn.clicked.connect(self.toggle_formation)
         top.addWidget(self.expand_btn)
@@ -548,6 +578,70 @@ class Island(QWidget):
         col.addLayout(row)
         return page
 
+    def _build_choose(self) -> QWidget:
+        """Several things on the screen could be meant. The same choices as the numbers there."""
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(22, 18, 22, 20)
+        col.setSpacing(6)
+        self.choose_head = QLabel()
+        self.choose_head.setFont(font(18, SEMI, display=True))
+        self.choose_head.setWordWrap(True)
+        self.choose_head.setTextFormat(Qt.TextFormat.PlainText)
+        col.addWidget(self.choose_head)
+        self.choose_hint = Label("", 13.5, SOFT)
+        col.addWidget(self.choose_hint)
+        col.addSpacing(4)
+        self.choices: list[QPushButton] = []
+        for n in range(4):
+            b = _button("", "", 14.5)
+            b.setAccessibleName(f"Choice {n + 1}")
+            b.setStyleSheet("text-align: left;")
+            b.clicked.connect(lambda _c=False, i=n: self.choose(i))
+            self.choices.append(b)
+            col.addWidget(b)
+        col.addStretch()
+        none = _button("None of these", "link", 14)
+        none.clicked.connect(lambda: self.choose(-1))
+        stop = _button("Stop", "link", 14)
+        stop.clicked.connect(self.stop_clicked)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.addWidget(none)
+        foot.addStretch()
+        foot.addWidget(stop)
+        col.addLayout(foot)
+        return page
+
+    def _build_remark(self) -> QWidget:
+        """One quiet line about the user's own work, with what to do about it."""
+        page = QWidget()
+        col = QVBoxLayout(page)
+        col.setContentsMargins(18, 13, 12, 12)
+        col.setSpacing(9)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(_picture("eye", 24, WARN), 0, Qt.AlignmentFlag.AlignTop)
+        self.remark_text = QLabel()
+        self.remark_text.setFont(font(15.5))
+        self.remark_text.setWordWrap(True)
+        self.remark_text.setTextFormat(Qt.TextFormat.PlainText)
+        top.addWidget(self.remark_text, 1)
+        close = _tool("close", "Close", 18)
+        close.clicked.connect(lambda: self.answer_remark("close"))
+        top.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
+        col.addLayout(top, 1)
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        self.show_btn, self.fix_btn = _button("Show me", "", 14), _button("Fix it", "go", 14)
+        wrong = _button("Not a mistake", "link", 14)
+        for b, what in ((self.show_btn, "show"), (self.fix_btn, "fix"), (wrong, "wrong")):
+            b.clicked.connect(lambda _c=False, w=what: self.answer_remark(w))
+            row.addWidget(b)
+        row.addStretch()
+        col.addLayout(row)
+        return page
+
     def _build_result(self) -> QWidget:
         page = QWidget()
         row = QHBoxLayout(page)
@@ -598,6 +692,49 @@ class Island(QWidget):
         if self.state == "rest":
             self.sync()
 
+    def set_ears(self, on: bool) -> None:
+        """It listens for its name. The microphone shows that all the time."""
+        if on != self._ears_on:
+            self._ears_on = on
+            self.rest_mic.setIcon(icon("mic", 18, ACCENT if on else SOFT))
+            self.rest_mic.setToolTip("Listening for \u201cSkyHover\u201d. Click to speak (Ctrl+Shift+Space)" if on else "Speak (Ctrl+Shift+Space)")
+
+    def set_waiting(self, n: int) -> None:
+        """How many jobs wait their turn."""
+        self.waiting = n
+        self.count_label.setText(f"{n} waiting")
+        self.count_label.setVisible(n > 0)
+        self._show_note()
+        self.sync()
+
+    def set_power(self, text: str) -> None:
+        """What power mode has used so far, or "" while it is off. Always in sight while it is on."""
+        self.power = text
+        self.power_btn.setText("Power on" if text else "Power off")
+        self.power_btn.setStyleSheet(f"color: {WARN};" if text else "")
+        self._show_note()
+        self.sync()
+
+    def show_remark(self, text: str, *, place: bool, seconds: int = 40) -> None:
+        self.remark = text
+        self.remark_text.setText(text)
+        self.show_btn.setVisible(place)
+        self._remark_timer.start(seconds * 1000)
+        self.sync()
+
+    def answer_remark(self, what: str) -> None:
+        if self.remark and what != "show":
+            self.remark = ""
+            self._remark_timer.stop()
+            self.sync()
+        self.remark_answered.emit(what)
+
+    def _remark_over(self) -> None:
+        if self.remark and self._panel.contains(QPointF(self.mapFromGlobal(self.cursor().pos()))):
+            self._remark_timer.start(3000)  # still being read
+        elif self.remark:
+            self.answer_remark("close")
+
     def set_phone(self, text: str) -> None:
         """A phone is watching or in control. That is always in sight at the PC."""
         self.phone = text
@@ -607,7 +744,13 @@ class Island(QWidget):
         self.sync()
 
     def _show_note(self) -> None:
-        note, color = (self.phone, WARN) if self.phone else self._note
+        note, color = self._note
+        if self.phone:
+            note, color = self.phone, WARN
+        elif self.power:
+            note, color = self.power, WARN
+        elif self.waiting:
+            note, color = f"{self.waiting} waiting", ACCENT_TEXT
         self.rest_note.setText(note)
         self.rest_note.setStyleSheet(f"color: {color};")
         self.rest_note.setVisible(bool(note))
@@ -668,6 +811,7 @@ class Island(QWidget):
         """The user has the mouse and keyboard, and the job waits."""
         changed, self.paused = on != self.paused, on
         self.resume_btn.setVisible(on)
+        self.add_btn.setVisible(not on)  # what they say now is for this job
         if not changed:
             return
         self.ring.holding = self.formation.holding = on
@@ -736,8 +880,10 @@ class Island(QWidget):
         self.sync()
 
     def ask_permission(
-        self, text: str, reason: str, *, title: str = "Allow this step?", yes: str = "Allow once", no: str = "Don't allow"
+        self, text: str, reason: str, *, title: str = "Allow this step?", yes: str = "Allow once", no: str = "Don't allow",
+        seconds: int = CONFIRM_S, silence: bool = False,
     ) -> None:
+        """`silence` is what it means when nobody answers within `seconds`."""
         self.confirm_head.setText(title)
         self.allow_btn.setText(yes)
         self.deny_btn.setText(no)
@@ -747,11 +893,67 @@ class Island(QWidget):
         self.confirm_reason.setText(reason[:1].upper() + reason[1:])
         self.confirming = True
         self.timed_out = False
-        self._confirm_total = self._confirm_left = CONFIRM_S * 10
+        self._on_silence = silence
+        self._confirm_total = self._confirm_left = seconds * 10
         self._confirm_timer.start()
         self.ring.holding = self.formation.holding = True
         self.pace.hold(True)
         self.sync()
+
+    def ask_choice(self, question: str, labels: Sequence[str]) -> None:
+        """Which of the things ringed on the screen?"""
+        self.choose_head.setText(question)
+        self.choose_hint.setText("Say a number, or click one here or on the screen")
+        for n, b in enumerate(self.choices):
+            b.setVisible(n < len(labels))
+            if n < len(labels):
+                name = labels[n] or "This one"
+                b.setText(f"{n + 1}    {name if len(name) <= 44 else name[:43].rstrip() + '…'}")
+                b.setToolTip(name)
+                b.setAccessibleName(f"{n + 1}: {name}")
+        self.choosing = len(labels)
+        self.confirming = True
+        self.timed_out = False
+        self._confirm_total = self._confirm_left = CHOOSE_S * 10
+        self._confirm_timer.start()
+        self.ring.holding = self.formation.holding = True
+        self.pace.hold(True)
+        self.sync()
+
+    def choose(self, n: int) -> None:
+        """Answer a choice once."""
+        if self.confirming and self.choosing:
+            self.choosing = 0
+            self._settle()
+            self.chosen.emit(n)
+
+    def _settle(self) -> None:
+        self.confirming = False
+        self._confirm_timer.stop()
+        if not self.paused:
+            self.ring.holding = self.formation.holding = False
+            self.pace.hold(False)
+        self.sync()
+
+    def make_room(self, avoid: Sequence[QRectF]) -> None:
+        """Move away from things on the screen that the open question is about."""
+        screen = QGuiApplication.screenAt(self.mapToGlobal(self._panel.center().toPoint())) or QGuiApplication.primaryScreen()
+        if screen is None or not avoid:
+            return
+        goal = self.target()
+        now = QPointF(self.pos()) + goal.topLeft()
+        spot = clear_spot(goal, now, screen.availableGeometry(), avoid)
+        if spot != now:
+            if self._home is None:
+                self._home = self.pos()
+            self.move((spot - goal.topLeft()).toPoint())
+            self._refresh_backdrop()
+
+    def go_home(self) -> None:
+        home, self._home = self._home, None
+        if home is not None:
+            self.move(home)
+            self._refresh_backdrop()
 
     def restart_countdown(self, seconds: int) -> None:
         """The question was only just read out: give the full time to answer."""
@@ -762,12 +964,10 @@ class Island(QWidget):
         """Answer once. Also called when a stop makes the question moot."""
         if not self.confirming:
             return
-        self.confirming = False
-        self._confirm_timer.stop()
-        if not self.paused:
-            self.ring.holding = self.formation.holding = False
-            self.pace.hold(False)
-        self.sync()
+        if self.choosing:
+            self.choose(NOBODY if self.timed_out else -1)
+            return
+        self._settle()
         self.decided.emit(allowed)
 
     def _confirm_tick(self) -> None:
@@ -775,7 +975,7 @@ class Island(QWidget):
         self.update()
         if self._confirm_left <= 0:
             self.timed_out = True
-            self.decide(False)
+            self.decide(self._on_silence and not self.choosing)
 
     def toggle_formation(self) -> None:
         self.expanded = not self.expanded
@@ -822,15 +1022,17 @@ class Island(QWidget):
 
     def _pick_state(self) -> str:
         if self.confirming:
-            return "confirm"
+            return "choose" if self.choosing else "confirm"
         if self.watching:
             return "teach"
-        if self.running and not (self.paused and self.asking):
+        if self.running and not self.asking:
             return "work"
         if self.asking:
             return "ask"
         if self.result is not None:
             return "tick" if self._brief() else "result"
+        if self.remark:
+            return "remark"
         return "listen" if self.listening else "rest"
 
     def _size_for(self, state: str) -> tuple[float, float, float]:
@@ -849,10 +1051,16 @@ class Island(QWidget):
         if state == "work":
             if self.expanded:
                 return 780, 74 + 1 + 240, 24
-            return 780 if self.time_label.text() or self.phone or self.paused else 620, 74 + (70 if self.cards_box.count() else 0), 24
+            return 780 if self.time_label.text() or self.phone or self.paused or self.waiting else 620, 74 + (70 if self.cards_box.count() else 0), 24
         if state == "confirm":
             lines = self.confirm_text.heightForWidth(420 - 44)
             return 420, 164 + max(20, min(lines, 240)), 24
+        if state == "remark":
+            lines = self.remark_text.heightForWidth(480 - 100)
+            return 480, 74 + max(24, min(lines, 120)), 22
+        if state == "choose":
+            lines = self.choose_head.heightForWidth(420 - 44)
+            return 420, 112 + max(24, min(lines, 96)) + self.choosing * 47, 24
         lines = self.result_text.heightForWidth(520 - 118)
         return 520, 32 + max(30, min(lines, 340)), 22
 
@@ -1071,6 +1279,9 @@ class Island(QWidget):
             self.toggle_formation()
 
     def keyPressEvent(self, event) -> None:
+        if self.choosing and event.text() and event.text() in "1234"[: self.choosing]:
+            self.choose(int(event.text()) - 1)
+            return
         if event.key() == Qt.Key.Key_Escape:
             if self.confirming:
                 self.decide(False)

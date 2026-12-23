@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication
 
 from .config import SkyHoverSettings, apply_api_keys_to_env
 from .engine import SkyHoverEngine
+from . import startup
 from .overlay import ScreenOverlay
 from .ui import SkyHoverUI, make_tray_icon
 from .voice import VoiceRecorder
@@ -84,6 +85,8 @@ def main() -> int:
 
         return run(Path(sys.argv[2]))
 
+    if pid := startup.after(sys.argv):
+        startup.wait_for(pid)
     if not _acquire_single_instance():
         _show_running_copy()
         return 0
@@ -115,7 +118,7 @@ def main() -> int:
 
     ui = SkyHoverUI(settings=settings, workflows=workflows, overlay=overlay, engine=engine, voice=voice)
     ui.show()
-    if not settings.setup_done:
+    if not settings.setup_done and startup.QUIET not in sys.argv:
         ui.open_setup()
     _watch_for_reopening(ui.reopened.emit)
     ui.speech_ready = False
@@ -127,6 +130,7 @@ def main() -> int:
     if settings.setup_done:
         engine.warm_up_provider()
     ui.phone.start()
+    ui.routine.start()
     app.aboutToQuit.connect(ui.phone.close)
 
     return app.exec()

@@ -21,6 +21,7 @@ class DrainMixin:
     _drain_task: asyncio.Task | None = None
 
     def start_drain(self, is_result: Callable[[dict], bool]) -> None:
+        """`is_result` also counts what the reply used, which is only known at its end."""
         self.turns += 1
         self._drain_task = asyncio.get_running_loop().create_task(self._drain(self.proc, is_result))
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import ctypes
 import datetime
@@ -38,7 +39,7 @@ from freefall.safety.gate import SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
-from . import fusion, hearing, held, teach
+from . import fusion, hearing, held, marks, teach, usage
 from .connectors import TOOLS_RE, USE_RE, Connectors
 from .apps import installed, words
 from .compat import patch_input_hooks
@@ -289,6 +290,8 @@ def is_hard(task: str, app: str = "") -> bool:
 
 
 MAX_NUDGES = 3  # times per request the model is told to carry on instead of stopping
+MAX_QUESTIONS = 6  # asked on the screen in one job
+RINGS_GONE_S = 0.2  # until the screen is drawn without them
 PLAN_REMINDER_TURNS = 4  # acting this often without touching the plan
 STUCK_AFTER, GIVE_UP_AFTER = 3, 6  # identical turns in a row
 _QUESTION_RE = re.compile(
@@ -403,6 +406,7 @@ _HARMLESS = frozenset({"say", "done", "note", "wait", "task", "box", "highlight"
 
 
 # These change what is seen, never a file
+_CHANGES = frozenset({"click", "double", "drag", "type", "press"})
 _TOUCHES_NOTHING = frozenset({"scroll", "move", "hover", "cursor"})
 
 
@@ -459,6 +463,10 @@ class EngineCallbacks:
     on_display_changed: Callable[[DisplayGeometry], None] = lambda display: None
     on_context_update: Callable[[int, int], None] = lambda used, limit: None
     on_approval: Callable[[str, str], Awaitable[bool]] | None = None
+    # A question about things on the screen: (question, their names). None means nobody answered.
+    on_choice: Callable[[str, list[str]], Awaitable[marks.Answer | None]] | None = None
+    # Rings around those things, and the window they are in. An empty list takes them away.
+    on_marks: Callable[[list[marks.Mark], int], None] = lambda rings, hwnd: None
     on_run_finished: Callable[[bool, list[str]], None] = lambda ok, cmds: None
     # What the UI draws. Kinds: task{title}, step{text}, helper{id, model, task, standalone},
     # helper_done{id, ok, text}, say{text}, end{ok, text}.
@@ -989,6 +997,12 @@ class SkyHoverEngine:
         self._beside = False  # the job has worked without the screen so far, beside the user
         self._netted = False  # the way back was prepared for this job
         self._remote = False  # the current job was asked for on the phone
+        self._alone = False  # it was started by a schedule, so nobody may be there: risky steps always need a yes
+        self.user_typing = False  # the user is writing the next request, so the keyboard is theirs
+        self.power = False  # power mode: a picture goes along with every request
+        self.usage = usage.UsageLog((settings._path.parent if settings._path else DATA_DIR) / "usage.json")
+        self._looks: dict[str, collections.deque[bool]] = {}  # by program: whether the model asked to see it
+        self._about: tuple[int, int, int, int] | None = None  # where the step that is asked about would land
         self._spoken = False  # the request came from speech recognition
         self._also: tuple[str, ...] = ()  # other ways it could be heard
         self._display = 0  # the monitor a phone is looking at, where its request is meant
@@ -1163,6 +1177,7 @@ class SkyHoverEngine:
         target_spec = (provider_spec or self.settings.provider).strip()
 
         async def _warm() -> None:
+            usage.begin(self.usage, "jobs")
             try:
                 vendor = target_spec.split(":", 1)[0].strip().lower()
                 if vendor in ("antigravity", "agy"):
@@ -1265,7 +1280,7 @@ class SkyHoverEngine:
 
         asyncio.run_coroutine_threadsafe(_run(), self._loop)
 
-    def spawn_background_subagent(self, prompt: str) -> None:
+    def spawn_background_subagent(self, prompt: str, *, kind: str = "helpers") -> None:
         """Run a read-only non-GUI sub-agent in parallel (never touches mouse or keyboard)."""
         clean = prompt.strip()
         if not clean:
@@ -1287,7 +1302,8 @@ class SkyHoverEngine:
             self.cb.on_activity("helper", {"id": job_id, "model": sub_spec, "task": clean, "standalone": True})
             t0 = time.perf_counter()
             try:
-                result = await run_background_subagent(clean, sub_spec, self.settings)
+                with usage.counted_as(self.usage, kind):
+                    result = await run_background_subagent(clean, sub_spec, self.settings)
                 dt = time.perf_counter() - t0
                 self._log("say", f"🤖 [sub-agent #{job_id} done in {dt:.1f}s] {result}")
                 self._toast(f"🤖 Sub-agent #{job_id} done ({dt:.1f}s)", "emerald")
@@ -1306,7 +1322,7 @@ class SkyHoverEngine:
 
         asyncio.run_coroutine_threadsafe(_bg(), self._loop)
 
-    def submit_task(self, text: str, *, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = ()) -> None:
+    def submit_task(self, text: str, *, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), alone: bool = False) -> None:
         clean = text.strip()
         if not clean:
             return
@@ -1322,7 +1338,7 @@ class SkyHoverEngine:
         if self._loop is None or not self._loop.is_running():
             self.start()
         assert self._loop is not None
-        self._remote, self._display, self._spoken, self._also = remote, display, spoken, tuple(also)
+        self._remote, self._display, self._spoken, self._also, self._alone = remote, display, spoken, tuple(also), alone
         run = self._prepared
         if run is not None and not run.dropped and held.same_words(run.text, clean):
             self._prepared = None
@@ -1434,7 +1450,7 @@ class SkyHoverEngine:
         if self.settings.subagents_enabled and classify_task(clean, self.settings).background_only:
             return
         self.drop_prepared()
-        self._remote, self._display, self._spoken, self._also = False, 0, True, ()  # only speech at the PC is worked on ahead
+        self._remote, self._display, self._spoken, self._also, self._alone = False, 0, True, (), False  # only speech at the PC is worked on ahead
         if self._loop is None or not self._loop.is_running():
             self.start()
         assert self._loop is not None
@@ -1525,7 +1541,8 @@ class SkyHoverEngine:
         self.cb.on_activity("helper", {"id": job_id, "model": spec, "task": question, "standalone": False})
         ok, text = False, "stopped"
         try:
-            text = (await run_background_subagent(question, spec, self.settings)).strip() or "found nothing"
+            with usage.counted_as(self.usage, "helpers"):
+                text = (await run_background_subagent(question, spec, self.settings)).strip() or "found nothing"
             ok = True
         except Exception as exc:
             text = f"failed: {exc}"
@@ -1558,19 +1575,81 @@ class SkyHoverEngine:
         if self.settings.mode in ("dry-run", "guide"):
             self._log_cmd("warn", f"would ask: {{}} ({verdict.reason})", cmd)
             return True
-        if self.settings.safety_mode == "yolo" and not (self._pushed or self._remote):
+        if self.settings.safety_mode == "yolo" and not (self._pushed or self._remote or self._alone):
             self._log_cmd("warn", f"YOLO auto-allowed: {{}} ({verdict.reason})", cmd)
             return True
         if self.cb.on_approval is None:
             return False
         self.cb.on_state("confirm", f"Approve: {describe_command(cmd)}")
         self.spoken_request = permission(cmd, verdict.reason or "", self.speaker_language)
-        try:
-            approved = await self.cb.on_approval(_readable(cmd), plain_reason(verdict.reason or "Sensitive action"))
-        except Exception:
-            approved = False
+        approved = await self._ask_with_ring(_readable(cmd), plain_reason(verdict.reason or "Sensitive action"))
         self.cb.on_state("acting" if approved else "paused", "Approved" if approved else "Denied")
         return bool(approved)
+
+    async def _ask_with_ring(self, what: str, why: str) -> bool:
+        """A yes or no at the PC or on the phone, with a ring around what it is about."""
+        if self.cb.on_approval is None:
+            return False
+        ring = self._about
+        if ring is not None:
+            self.cb.on_marks([marks.Mark(*ring)], self._last_target_hwnd)
+        try:
+            return bool(await self.cb.on_approval(what, why))
+        except Exception:
+            return False
+        finally:
+            if ring is not None:
+                self.cb.on_marks([], 0)
+                await asyncio.sleep(RINGS_GONE_S)
+
+    async def _ask_on_screen(self, question: str, wanted: list[marks.Mark]) -> marks.Answer | None:
+        """Show what the model means, and wait for the user to choose. None: nobody answered."""
+        if self.cb.on_choice is None:
+            return None
+        self.cb.on_state("confirm", question)
+        self._log("say", question)
+        self.cb.on_marks(wanted, self._last_target_hwnd)
+        try:
+            return await self.cb.on_choice(question, [m.label for m in wanted])
+        finally:
+            self.cb.on_marks([], 0)
+            await asyncio.sleep(RINGS_GONE_S)
+
+    def _placed(self, wanted: marks.Wanted, mapping: Mapping, display: DisplayGeometry | None) -> marks.Mark | None:
+        """A mark line as a place on the desktop, or None if there is nothing like it."""
+        if wanted.id:
+            el = self._elements[wanted.id - 1] if 0 < wanted.id <= len(self._elements) else None
+            if el is None:
+                return None
+            if el.control is not None:
+                x0, y0, x1, y1 = el.control.rect
+            else:
+                gx, gy = mapping.to_global(el.cx, el.cy)
+                x0, y0, x1, y1 = int(gx) - 30, int(gy) - 15, int(gx) + 30, int(gy) + 15
+            label = wanted.label or el.name
+        else:
+            bx, by, bw, bh = wanted.box
+            gx, gy = mapping.to_global(bx, by)
+            ex, ey = mapping.to_global(bx + bw, by + bh)
+            x0, y0, x1, y1, label = int(gx), int(gy), int(ex), int(ey), wanted.label
+        if display is not None:  # nothing beside the screen
+            x0, x1 = max(x0, int(display.x)), min(x1, int(display.x + display.width_pt))
+            y0, y1 = max(y0, int(display.y)), min(y1, int(display.y + display.height_pt))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        return marks.Mark(x0, y0, x1 - x0, y1 - y0, label)
+
+    def _spot(self, cmd: Command, mapping: Mapping, el: UIAElement | None = None) -> tuple[int, int, int, int] | None:
+        """Where a step would land, to show it before asking about it."""
+        if el is not None and el.control is not None:
+            x0, y0, x1, y1 = el.control.rect
+            if x1 - x0 > 2 and y1 - y0 > 2:
+                return x0, y0, x1 - x0, y1 - y0
+        x, y = cmd.args.get("x", cmd.args.get("x1")), cmd.args.get("y", cmd.args.get("y1"))
+        if x is None or y is None:
+            return None
+        gx, gy = mapping.to_global(x, y)
+        return int(gx) - 26, int(gy) - 26, 52, 52
 
     def _note_if_password(self, cmd: Command) -> None:
         """Remember that `cmd` types into a password field, so its text is never saved."""
@@ -1739,7 +1818,9 @@ class SkyHoverEngine:
         self._controls = []
         self._problem, self._open_failed = "", False
         self._pushed = False
+        self._about = None
         feedback_lines: list[str] = []
+        usage.begin(self.usage, "scheduled" if self._alone else "jobs")
         try:
             self.speaker_language = self.speaker.language = spoken_language(task_text, self.speaker_language)
             self.cb.on_activity("task", {"title": task_text})
@@ -1764,8 +1845,8 @@ class SkyHoverEngine:
             if wf_match is not None:
                 wf, params = wf_match
                 if missing := missing_params(wf, params):
-                    usage = " ".join(f"{name}=…" for name in missing)
-                    self._log("error", f"Workflow '{wf.name}' needs values. Try: run workflow {wf.name} {usage}")
+                    example = " ".join(f"{name}=…" for name in missing)
+                    self._log("error", f"Workflow '{wf.name}' needs values. Try: run workflow {wf.name} {example}")
                     self.cb.on_state("error", f"Missing: {', '.join(missing)}")
                     end_text = f"This workflow needs: {', '.join(missing)}"
                     return
@@ -1893,7 +1974,7 @@ class SkyHoverEngine:
             gate = SafetyGate(
                 confirm=self._confirm_callback,
                 live=live,
-                confirmations=(self.settings.safety_mode == "safety" or self._remote),
+                confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone),
                 platform="windows",
             )
             backend = self._backend_factory() if live else _NullBackend()
@@ -1903,6 +1984,8 @@ class SkyHoverEngine:
             if live and self.connectors.any_on:
                 await self.connectors.start(3.0)  # they were started with SkyHover, so this rarely waits
             allowed_tools: set[str] = set()
+            asks_here = live and self.settings.ask_on_screen != "never"
+            questions = 0
             tool_rounds = 0
             helper_rounds = 0
             discarded = 0  # replies in a row that were out of date
@@ -1927,6 +2010,7 @@ class SkyHoverEngine:
                 helpers = {t: q for t, q in helpers.items() if not t.done()}
                 force_vision = look or self.settings.vision_mode == "always"
                 look = False
+                habit = turn == 1 and not force_vision and self._sees_better(self.last_app)
                 uia_block = ""
                 control_names: list[str] = []
                 self._elements = []
@@ -2011,6 +2095,8 @@ class SkyHoverEngine:
                         ctx_text += "\n\n" + _KEEP_GOING
                         if hard_spec and active_provider_spec != hard_spec:
                             ctx_text += "\n" + _STRONGER
+                    if asks_here:
+                        ctx_text += "\n\n" + marks.INSTRUCTIONS
                     ctx_text += "\n\n" + (_CANNOT_SEE if self.settings.eyes_free else _ENDING)
                 fresh = took_over or turn > 1 and is_warm_cli_provider(active_provider_spec) and not get_warm_session_status(active_provider_spec)[0]
                 if plan := self.job.plan_block():
@@ -2062,6 +2148,8 @@ class SkyHoverEngine:
                 helpers_sent = 0
                 wait_helpers = False
                 carry_on = ""
+                asking = ""
+                marked: list[marks.Mark] = []
                 stronger = False
                 tool_calls: list[tuple[str, str, str]] = []
                 script: list[str] | None = None  # being written
@@ -2071,7 +2159,7 @@ class SkyHoverEngine:
 
                 async def _handle_streamed_line(raw_norm: str) -> None:
                     nonlocal step_ok, hit_done, done_text, said, look, zoom, helpers_sent, wait_helpers, carry_on, own_plan
-                    nonlocal stronger, script, script_code, turns_since_plan, checked
+                    nonlocal stronger, script, script_code, turns_since_plan, checked, asking
                     if script is not None:
                         if _SCRIPT_END_RE.match(raw_norm):
                             script_code, script = "\n".join(script), None
@@ -2101,6 +2189,16 @@ class SkyHoverEngine:
                     if not force_vision and raw_norm.strip().lower() == "look":
                         look = True
                         return
+                    if asks_here and (wanted := marks.parse_mark(raw_norm)) is not None:
+                        place = self._placed(wanted, mapping, frame.display)
+                        if place is not None and len(marked) < marks.MOST:
+                            marked.append(place)
+                        return
+                    if asks_here and (asked_what := marks.parse_ask(raw_norm)):
+                        asking = asked_what
+                        return
+                    if marked:
+                        return  # a step for something it still has to ask about
                     if helper_limit and _WAIT_HELPERS_RE.match(raw_norm):
                         wait_helpers = True
                         return
@@ -2173,7 +2271,7 @@ class SkyHoverEngine:
 
                 stream_kwargs: dict[str, Any] = {"images": [frame], "max_tokens": 6000 if scripts else 1500}
                 if is_warm_cli_provider(active_provider_spec):
-                    stream_kwargs["force_vision"] = force_vision
+                    stream_kwargs["force_vision"] = force_vision or habit or self.power
                 stream_gen = provider.stream(messages, **stream_kwargs)
 
                 async def _show_thinking() -> None:
@@ -2198,19 +2296,23 @@ class SkyHoverEngine:
                 ticker = asyncio.create_task(_show_thinking())
                 try:
                     async for chunk in stream_gen:
-                        if self._killswitch.stopped or self.handover.held or not step_ok or hit_done or look or carry_on or stronger or script_code:
+                        if self._killswitch.stopped or self.handover.held or not step_ok or hit_done or look or carry_on or asking or stronger or script_code:
                             break
                         for norm_line in _normalize_chunk(line_buf, chunk, verbatim=lambda: script is not None):
                             await _handle_streamed_line(norm_line)
-                            if self._killswitch.stopped or not step_ok or hit_done or look or carry_on or stronger or script_code:
+                            if self._killswitch.stopped or not step_ok or hit_done or look or carry_on or asking or stronger or script_code:
                                 break
                 finally:
                     ticker.cancel()
-                    if (hit_done or look or carry_on or stronger or script_code) and not self._killswitch.stopped:
+                    if (hit_done or look or carry_on or asking or stronger or script_code) and not self._killswitch.stopped:
                         provider.keep_warm = True  # the reply is over: keep the session for the next one
                     await stream_gen.aclose()
+                    if not is_warm_cli_provider(active_provider_spec):
+                        usage.record_timing(provider)
 
-                if not self._killswitch.stopped and step_ok and not hit_done and not (look or carry_on or stronger or script_code):
+                if turn == 1 and not (force_vision or habit or self.power) and is_warm_cli_provider(active_provider_spec):
+                    self._looks.setdefault(self.last_app, collections.deque(maxlen=6)).append(look and zoom is None)
+                if not self._killswitch.stopped and step_ok and not hit_done and not (look or carry_on or asking or stronger or script_code):
                     for norm_line in _normalize_chunk(line_buf, "", flush=True, verbatim=lambda: script is not None):
                         await _handle_streamed_line(norm_line)
                     for parsed in parser.flush():
@@ -2275,6 +2377,23 @@ class SkyHoverEngine:
                         feedback_lines.append("Your script was not run.")
                     continue
                 discarded = 0
+
+                if len(marked) > 1 and not asking:
+                    asking = say("which_one", self.speaker_language)
+                if asking and step_ok and not hit_done and not self._killswitch.stopped:
+                    await held.go_ahead()
+                    questions += 1
+                    answer = await self._ask_on_screen(asking, marked)
+                    if self._killswitch.stopped:
+                        break
+                    if answer is None or questions > MAX_QUESTIONS:  # the job ends with the question, and any later answer goes on from there
+                        done_text, ok, done_seen = asking if asking.endswith("?") else asking + "?", True, True
+                        break
+                    feedback_lines[:] = [marks.told(asking, marked, answer)]
+                    history_lines.append(f"ask {quote(asking)}")
+                    idle_since_nudge = False
+                    turn -= 1  # asking is not a step
+                    continue
 
                 if tool_calls and step_ok and not hit_done and not self._killswitch.stopped:
                     await held.go_ahead()
@@ -2530,7 +2649,7 @@ class SkyHoverEngine:
             return f"{label}: the arguments have to be one JSON object on the same line."
         self._beside = True
         what = f"{name}: {tool.replace('_', ' ').replace('-', ' ')}"
-        always = self.settings.safety_mode == "safety" or self._remote
+        always = self.settings.safety_mode == "safety" or self._remote or self._alone
         if always and self.connectors.must_ask(name, found) and label not in allowed:
             details = "\n".join(f"{k}: {str(v)[:200]}" for k, v in list(given.items())[:8])
             self.spoken_request = say("use_tool", self.speaker_language, what=what) + " " + say("yes_no", self.speaker_language)
@@ -2568,6 +2687,12 @@ class SkyHoverEngine:
         """Before anything is done to the PC: nobody else is using it, and this program is fine to use."""
         stopped = lambda: self._killswitch.stopped  # noqa: E731
         if self.handover.held:
+            return False
+        if self.user_typing:
+            self.cb.on_activity("step", {"text": "Waiting while you type"})
+            while self.user_typing and not self._brake().stopped:
+                await asyncio.sleep(0.05)
+            self._look_again = True
             return False
         if self._beside and self.handover.used_within(20):
             # So far this went on beside the user's own work. Do not grab the mouse from their hand
@@ -2636,7 +2761,7 @@ class SkyHoverEngine:
         gate = SafetyGate(
             confirm=self._confirm_callback,
             live=live,
-            confirmations=(self.settings.safety_mode == "safety" or self._remote),
+            confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone),
             platform="windows",
         )
         backend = self._backend_factory() if live else _NullBackend()
@@ -2698,6 +2823,7 @@ class SkyHoverEngine:
         if cmd.verb == "control":
             return await self._use_control(cmd, gate=gate, executor=executor, mapping=mapping, frame=frame, mode=mode, context=context, live=live)
 
+        self._about = self._spot(cmd, mapping, self._element_at(cmd)) if live and cmd.verb in ("click", "double", "drag") else None
         verdict = await gate.check(cmd, frame, context)
         under = self._element_at(cmd) if verdict.action == "allow" and cmd.verb in ("click", "double") else None
         if under is not None:
@@ -2717,6 +2843,8 @@ class SkyHoverEngine:
             self._problem = "I stopped, because that step wasn't allowed."
             return False, False
 
+        if live and self.settings.ask_on_screen == "always" and cmd.verb in _CHANGES and not await self._first_shown(cmd):
+            return False, False
         shape = _command_to_overlay(cmd, mapping, mode)
         if shape is not None:
             self.cb.on_overlay(shape)
@@ -2803,6 +2931,24 @@ class SkyHoverEngine:
             self._log_cmd("act", f"[{mode}] would run: {{}}", cmd)
         return True, False
 
+    async def _first_shown(self, cmd: Command) -> bool:
+        """For people who want to see every change before it happens."""
+        what = _step_text(cmd, self._controls)
+        self.spoken_request = f"{what}. " + say("yes_no", self.speaker_language)
+        self.cb.on_state("confirm", what)
+        if await self._ask_with_ring(what, "You asked to see every change first"):
+            return not self._brake().stopped
+        self._problem = "I stopped, because you didn't want that step."
+        return False
+
+    def _sees_better(self, app: str) -> bool:
+        """Whether models usually ask for a picture of this program anyway: then it goes along at once."""
+        seen = self._looks.get(app)
+        if not app or seen is None or len(seen) < 3 or sum(seen) * 2 < len(seen):
+            return False
+        seen.popleft()  # now and then, find out again
+        return True
+
     def _element_at(self, cmd: Command) -> UIAElement | None:
         """The named control a pixel click lands on: the smallest one around that point."""
         x, y = cmd.args.get("x", 0), cmd.args.get("y", 0)
@@ -2861,10 +3007,13 @@ class SkyHoverEngine:
         cmd.args["shown"] = el.name or el.role
         if el.name:
             cmd.args["named"] = self._named(op, el)
+        self._about = self._spot(cmd, mapping, el) if live else None
         verdict = await gate.check(_as_element("el_press" if text is None else "el_type", el, cmd.raw, text), frame, context)
         if verdict.action != "allow" and (live or verdict.action == "deny"):
             self._log_cmd("error", f"DENIED: {{}} ({verdict.reason})", cmd)
             self._problem = f'I stopped, because "{el.name}" wasn\'t allowed.'
+            return False, False
+        if live and self.settings.ask_on_screen == "always" and not await self._first_shown(cmd):
             return False, False
         self.cb.on_activity("step", {"text": _step_text(cmd)})
         if not live:

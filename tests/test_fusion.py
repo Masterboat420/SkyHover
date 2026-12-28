@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import re
 import sys
 import threading
 import time
@@ -122,6 +123,18 @@ def test_a_script_runs_and_reports(inside_fusion):
     assert "2 bodies in the root" in result.summary and "20.00 x 20.00 x 40.00 mm" in result.summary
     assert inside_fusion.app.activeProduct.rootComponent.name == "Cube"
     assert "It ran." in result.for_model()
+
+
+def test_what_the_model_is_promised_is_there(inside_fusion):
+    """The model is told these are ready to use, also inside its own functions."""
+    promised = re.search(r"Ready to use: (.+?) to convert", fusion.INSTRUCTIONS, re.S)[1]
+    names = [re.match(r"\w+", part)[0] for part in re.sub(r"\([^)]*\)", "", promised.replace(" and ", ", ")).split(", ")]
+    assert "math" in names and len(names) >= 8
+    code = "def look():\n    return [" + ", ".join(names) + "]\nprint(len(look()), round(math.pi, 2))"
+    result = asyncio.run(fusion.run(code))
+    assert result.ok, result.error
+    assert result.output.split() == [str(len(names)), "3.14"]
+    assert all(asyncio.run(fusion.run(f"print({name})")).ok for name in ("random", "itertools", "functools", "collections"))
 
 
 def test_errors_name_the_line(inside_fusion):

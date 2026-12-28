@@ -291,7 +291,7 @@ def test_the_name_as_this_user_says_it():
 
 def test_only_the_name_starts_anything(app, desk, monkeypatch):  # noqa: F811
     opened = []
-    monkeypatch.setattr(desk, "keep_listening", lambda: opened.append(True))
+    monkeypatch.setattr(desk, "keep_listening", lambda after=None: opened.append(True))
     monkeypatch.setattr(desk.routine.waker, "stop", lambda: None)
     desk.settings.wake_word = True
     desk.routine._on_heard("We should delete everything today")

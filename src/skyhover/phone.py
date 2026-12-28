@@ -15,6 +15,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 from .config import DATA_DIR
+from .correct import holds
 from .remote import PhoneServer, tailscale
 from .remote.devices import CODE_LASTS_S, Devices
 from .screen_cache import WindowsReader, is_blocked
@@ -261,6 +262,8 @@ class PhoneLink(QObject):
     def _on_command(self, kind: str, data: dict, who: str) -> None:
         ui, engine = self.ui, self.ui.engine
         self._saying += 1  # they are talking now
+        if kind == "hush":
+            return
         if kind == "resume":
             engine.give_back(data["text"])
         elif kind == "answer":
@@ -280,14 +283,17 @@ class PhoneLink(QObject):
             QTimer.singleShot(700, ui.restart)
         elif kind == "ask":
             text = data["text"]
-            if data.get("open") is True and engine.is_running and len(text.split()) < 2 and text.lower().strip(" .,!?") not in ui.stop_words:
+            if data.get("open") is True and engine.is_running and len(text.split()) < 2 and text.lower().strip(" .,!?") not in ui.stop_words and not holds(text):
                 return  # one word into an open microphone is more likely a cough than a job
+            if data.get("more") is True and ui.routine.join(text, remote=True, careful=True, first=lambda: self._add("you", text)):
+                return
             if engine.paused:
                 self._add("you", text)
                 engine.give_back(text)
             elif ui.island.confirming and self._question is not None and data.get("spoken") is True:
                 self._add("you", text)
-                ui._take_answer(text, tell=self.note)
+                if data.get("over") is not True or not ui._answers_yes(text, tell=self.note):
+                    ui._take_answer(text, tell=self.note)
             elif ui.island.confirming:
                 self._add("skyhover", "There is a question to answer first." if self._question else "Something needs an answer at the PC first.")
             elif text.startswith("/"):
@@ -320,7 +326,7 @@ class PhoneLink(QObject):
     def note(self, text: str, bad: bool = False) -> None:
         self._add("skyhover", text, bad)
 
-    def question(self, title: str = "", text: str = "", reason: str = "", yes: str = "", no: str = "", options: list[str] | None = None) -> None:
+    def question(self, title: str = "", text: str = "", reason: str = "", yes: str = "", no: str = "", options: list[str] | None = None, aloud: str = "") -> None:
         """An open question, or none. With `options` it is a choice, otherwise yes or no."""
         if not title:
             self._question = None
@@ -333,7 +339,7 @@ class PhoneLink(QObject):
         self.server.publish(question=self._question)
         self.server.hurry()
         if self._question is not None and self.ui._remote:
-            self.say(self.ui.engine.spoken_request if title == "Allow this step?" else f"{title} {text}")
+            self.say(aloud or f"{title} {text}")
 
     def say(self, text: str) -> None:
         """Read `text` aloud on the phone, if it plays sound and the PC is not saying it already."""
@@ -341,14 +347,14 @@ class PhoneLink(QObject):
         if not text or not self.server.listening or not ui.settings.speak_answers or ui.settings.eyes_free:
             return
         self._saying += 1
-        mine = self._saying
+        mine, words = self._saying, shorten(text) if ui.settings.cut_in else ""
 
         def _work() -> None:
             try:
                 for samples, rate in ui.speaker.make(shorten(text), ui.engine.speaker_language if len(text) < 25 else ""):
                     if mine != self._saying:
                         return
-                    self.server.speak(samples, rate)
+                    self.server.speak(samples, rate, words)
             except Exception as exc:
                 ui.engine._log("warn", f"The phone's voice failed: {exc}")
 

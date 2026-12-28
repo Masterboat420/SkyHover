@@ -242,7 +242,7 @@ def test_speech_model_revision_is_downloadable():
     from skyhover import compat
 
     model = compat.local_speech().MODELS["parakeet:v3"]
-    assert model.revision != compat._DEAD_PARAKEET_REVISION
+    assert model.revision == compat._PARAKEET_REVISION != compat._DEAD_PARAKEET_REVISION
     assert sum(size for _name, size, _sha in model.files.values()) == 660_024_433
 
 

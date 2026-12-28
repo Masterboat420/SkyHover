@@ -17,6 +17,7 @@ LLKHF_INJECTED = 0x10
 LLMHF_INJECTED = 0x01
 
 _DEAD_PARAKEET_REVISION = "36f28a2de19134f6ff12d6fe9da639041b92ae7f"
+_PARAKEET_REVISION = "2b137ccbd5ba5421c1e1391a227af0ab94a9beb5"
 
 
 ECHO_S = 0.25  # how soon after our own event another program may repeat it
@@ -88,16 +89,17 @@ def _speech_runtime_available() -> bool:
 def local_speech():
     """Return `freefall.audio.local_speech` with a downloadable Parakeet V3 model.
 
-    The revision pinned by Freefall v0.3.0 was removed from Hugging Face (404),
-    so a first-time download could never succeed.
+    The revision pinned by Freefall v0.3.0 was removed from Hugging Face (404), so a first-time download could
+    never succeed. Later versions pin other files; these stay, so that nobody has to download the model again.
     """
     from freefall.audio import local_speech as mod
 
     model = mod.MODELS.get("parakeet:v3")
-    if model is not None and model.revision == _DEAD_PARAKEET_REVISION:
+    if model is not None and model.revision != _PARAKEET_REVISION:
         mod.MODELS["parakeet:v3"] = dataclasses.replace(
             model,
-            revision="2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
+            revision=_PARAKEET_REVISION,
+            **({"older": ()} if hasattr(model, "older") else {}),
             files={
                 "config.json": (
                     "config.json",

@@ -2,6 +2,7 @@ import pytest
 
 import skyhover.engine as engine_mod
 from skyhover.apps import InstalledApps
+from skyhover.uia import UIASnapshot
 from skyhover.voice import LocalSpeaker
 
 
@@ -36,3 +37,12 @@ def _leave_the_users_files_alone(monkeypatch):
     import skyhover.undo as undo
 
     monkeypatch.setattr(undo.SafetyNet.__init__, "__kwdefaults__", {"folders": lambda: [], "documents": lambda: []})
+
+
+@pytest.fixture(autouse=True)
+def _nothing_under_the_mouse(monkeypatch):
+    """What this PC shows right now must not change a result either."""
+    monkeypatch.setattr(engine_mod, "extract_foreground_uia", lambda **_: UIASnapshot())
+    monkeypatch.setattr("skyhover.controls.shared.at", lambda x, y: None)
+    monkeypatch.setattr("skyhover.controls.shared.focused", lambda: None)
+    monkeypatch.setattr(engine_mod, "focused_control", lambda: ("", "", ""))

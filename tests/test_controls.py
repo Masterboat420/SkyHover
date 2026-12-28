@@ -84,6 +84,12 @@ class _Program:
     def where(self, c):
         return None if c.name in self.hidden else c.centre
 
+    def at(self, x, y):
+        return None
+
+    def focused(self):
+        return None
+
     def activate(self, c):
         self.direct.append(c.name)
         return True
@@ -150,6 +156,10 @@ def test_fields_are_filled_directly_or_by_typing(shop):
 
 
 def test_a_password_is_never_saved(shop):
+    async def _yes(what, why):
+        return True
+
+    shop.run.engine.cb.on_approval = _yes  # a password asks whatever the settings say
     r = shop.ask("please fill it in", 'set #4 "hunter2"\ndone\n')
     assert shop.program.filled == [("Card code", "hunter2")]
     assert r.commands[0] == 'set "Card code" [Edit] "{{password}}"'

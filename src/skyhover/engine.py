@@ -18,7 +18,7 @@ import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterator, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Sequence
 
 import mss
 import numpy as np
@@ -39,20 +39,23 @@ from freefall.safety.gate import SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
-from . import fusion, hearing, held, marks, teach, usage
+from . import fusion, hearing, held, marks, power, serious, teach, usage
 from .connectors import TOOLS_RE, USE_RE, Connectors
 from .apps import installed, words
 from .compat import patch_input_hooks
 from .config import DATA_DIR, FREEFALL_EXE, FREEFALL_WINDOWS_EXE, SkyHoverSettings, short_model
-from . import controls
+from . import controls, hands, uia
+from .beside import Beside
 from .job import Job, asks_leave, is_answer, is_follow_up, is_unsure
 from .memory import MemoryStore
 from .handover import AppGuard, Brake, Handover, in_own_window, is_shortcut, says_go_on
+from .correct import More
 from .privacy import hidden, redact_command, redact_message
 from .providers import get_warm_session_status, is_warm_cli_provider, reset_all_warm_sessions, resolve_provider
 from .router import classify_task, run_background_subagent
 from .screen_cache import ScreenCache, WindowsReader, format_text_block, is_blocked
-from .uia import UIAElement, _find_target_hwnd, _process_name_for_pid, extract_foreground_uia, focused_is_password, open_names, top_window_on
+from .screenreader import focused_control
+from .uia import UIAElement, _find_target_hwnd, _process_name_for_pid, extract_foreground_uia, focused_is_password, open_names, open_windows, top_window_on
 from .undo import SafetyNet
 from .voice import LocalSpeaker
 from .natural_voice import language as spoken_language
@@ -468,6 +471,9 @@ class EngineCallbacks:
     # Rings around those things, and the window they are in. An empty list takes them away.
     on_marks: Callable[[list[marks.Mark], int], None] = lambda rings, hwnd: None
     on_run_finished: Callable[[bool, list[str]], None] = lambda ok, cmds: None
+    # SkyHover's own pointer on the desktop: x, y and what it does there ("click", "move"; "gone" at the end)
+    on_pointer: Callable[[int, int, str], None] = lambda x, y, what: None
+    on_clear_view: Callable[[], None] = lambda: None  # take it out of the picture that is about to be made
     # What the UI draws. Kinds: task{title}, step{text}, helper{id, model, task, standalone},
     # helper_done{id, ok, text}, say{text}, end{ok, text}.
     on_activity: Callable[[str, dict], None] = lambda kind, data: None
@@ -564,13 +570,20 @@ def capture_display_frame(
     exclude_hwnds: Sequence[int] = (),
     max_edge: int = MAX_IMAGE_EDGE,
     retouch: Retouch = lambda image, display: image,
+    ready: Callable[[], None] = lambda: None,
 ) -> Frame:
     """Describe the chosen Windows display as a Frame; its pixels are grabbed on first use."""
     displays = list_displays()
     target = _select_display(displays, display_mode, exclude_hwnds)
     width, height = fit_size(int(target.width_pt), int(target.height_pt), max_edge)
+
+
+    def _grab() -> bytes:
+        ready()
+        return encode_jpeg(downscale(retouch(_grab_display_image(target), target), max_edge), quality=JPEG_QUALITY)
+
     return LazyFrame(
-        lambda: encode_jpeg(downscale(retouch(_grab_display_image(target), target), max_edge), quality=JPEG_QUALITY),
+        _grab,
         seq=seq,
         t=time.monotonic(),
         width=width,
@@ -765,20 +778,23 @@ async def _paste_text_windows(text: str, executor: Executor, frame: Frame) -> tu
 
 
 def _focus_hwnd_windows(hwnd: int) -> bool:
-    if sys.platform != "win32" or not hwnd:
-        return False
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    SW_RESTORE = 9
     try:
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        return bool(user32.SetForegroundWindow(hwnd))
+        return hands.to_front(hwnd)
     except Exception:
         return False
 
 
 def _focus_window_windows(app_query: str, exclude_hwnds: Sequence[int] = ()) -> str | None:
     """Find a visible window matching process name or title and bring it to front."""
+    found = _window_called(app_query, exclude_hwnds)
+    if found is None:
+        return None
+    _focus_hwnd_windows(found[0])
+    return found[1]
+
+
+def _window_called(app_query: str, exclude_hwnds: Sequence[int] = ()) -> tuple[int, str] | None:
+    """(window, what it is) of the visible window whose program or title matches."""
     if sys.platform != "win32":
         return None
     q = app_query.strip().lower()
@@ -814,8 +830,7 @@ def _focus_window_windows(app_query: str, exclude_hwnds: Sequence[int] = ()) -> 
     if not matches:
         return None
     hwnd, pname, title = matches[0]
-    _focus_hwnd_windows(hwnd)
-    return f"{pname or 'window'} — {title[:60]}"
+    return hwnd, f"{pname or 'window'} — {title[:60]}"
 
 
 def _resolve_open_target(target: str) -> str:
@@ -958,7 +973,7 @@ class _NullBackend:
         return None
 
 
-class SkyHoverEngine:
+class SkyHoverEngine(Beside):
     """Runs agent tasks on a dedicated asyncio thread with SafetyGate, streaming exec, and memory."""
 
     def __init__(
@@ -991,6 +1006,13 @@ class SkyHoverEngine:
         self._running = False
         self._is_acting = False
         self.handover = Handover()
+        self.hands = hands.Hands()  # the window it works in, and the one the user is in
+        self._windows_before: set[int] = set()  # open before the last step
+        self._loan: tuple[tuple[int, int], int] | None = None  # to give back: where the mouse was, and the user's window
+        self._minder: asyncio.Task | None = None
+        self.more = More()  # what the user says about the running job
+        self._waiting: tuple[asyncio.Task, Any] | None = None  # the job and its model, while that is only thinking
+        self._gate: SafetyGate | None = None
         self.guard = AppGuard()
         self.net = SafetyNet((settings._path.parent if settings._path else DATA_DIR) / "undo")
         self.connectors = Connectors((settings._path.parent if settings._path else DATA_DIR) / "connectors.json")
@@ -1017,6 +1039,10 @@ class SkyHoverEngine:
         self._early_seen: tuple[str, str] | None = None
         self._early_done: list[tuple[str, str]] = []  # (command, what to tell the model)
         self._pushed = False  # the model wanted to ask first, so risky steps are confirmed even in YOLO mode
+        self._menu = power.Menu()  # the keys pressed so far, for the ones that switch the PC off
+        self._said_yes = False  # the user has just agreed to this very step
+        self._may_fill: set[tuple[str, ...]] = set()  # forms of this job that the user agreed to have filled in
+        self.are_you_sure = False  # the open permission question is about switching the PC off
         self._request = ""  # what the current job was asked for with
         self._began_typing = False  # the last step may be half done if it was interrupted
         self.spoken_request = ""  # the open permission question, for saying it aloud
@@ -1073,7 +1099,7 @@ class SkyHoverEngine:
     def _log_cmd(self, level: str, template: str, cmd: Command) -> None:
         """Log `template` with the command in place of `{}`; the file never gets typed text."""
         shown = describe_command(cmd)
-        safe = "type [text hidden]" if cmd.verb == "type" else redact_command(shown) if cmd.verb == "control" else shown
+        safe = "type [text hidden]" if cmd.verb == "type" else redact_command(shown) if "text" in cmd.args else shown
         self._log(level, template.replace("{}", shown), private=template.replace("{}", safe))
 
     def _toast(self, text: str, color: str = "cyan") -> None:
@@ -1094,6 +1120,9 @@ class SkyHoverEngine:
         self._thread = threading.Thread(target=self._run_loop, name="skyhover-engine", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=5.0)
+        if self._frame_provider is None:
+            uia.chooser = self.window_to_use
+            uia.others = lambda: [self.hands.person] if self.hands.beside else []
         installed.preload()
         self.refresh_connectors()
         threading.Thread(target=self._update_addin, name="skyhover-addin", daemon=True).start()
@@ -1131,6 +1160,8 @@ class SkyHoverEngine:
             loop.close()
 
     def shutdown(self) -> None:
+        if uia.chooser == self.window_to_use:
+            uia.chooser, uia.others = None, tuple
         self.stop("Shutting down")
         if self._loop and self._loop.is_running():
             with contextlib.suppress(Exception):
@@ -1165,6 +1196,50 @@ class SkyHoverEngine:
         self._log("info", "Carrying on")
         self._cb.on_activity("resumed", {})
         return True
+
+    def tell(self, text: str, *, goes_on: bool = False, spoken: bool = False, careful: bool = False) -> bool:
+        """Something about the running job: a correction, or the rest of the request. False if it cannot take it.
+
+        What the model was about to do is dropped, and it thinks again with these words. A step that has
+        begun is finished first.
+        """
+        if not self._running or self._killswitch.stopped or not self.more.add(text, goes_on=goes_on, spoken=spoken):
+            return False
+        if careful:  # from an open microphone or a phone: from here on risky steps need a yes
+            self._careful = True
+            if self._gate is not None:
+                self._gate.confirmations = True
+        self._log("user", f"> {text}")
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._think_again)
+        return True
+
+    def _think_again(self) -> None:
+        """On the engine's thread: do not wait for the end of a reply nobody will use."""
+        if self._waiting is not None and self.more.waiting:
+            task, provider = self._waiting
+            self._waiting = None
+            provider.keep_warm = True  # the conversation goes on
+            task.cancel()
+
+    async def _replies(self, stream: Any, provider: Any) -> AsyncIterator[str]:
+        """The model's reply, cut short when the user says something about the job."""
+        task = asyncio.current_task()
+        assert task is not None
+        while not self.more.waiting:
+            self._waiting = (task, provider)
+            try:
+                chunk = await anext(stream)
+            except StopAsyncIteration:
+                return
+            except asyncio.CancelledError:
+                if self._waiting is None and self.more.waiting and not self._killswitch.stopped:
+                    task.uncancel()
+                    return
+                raise
+            finally:
+                self._waiting = None
+            yield chunk
 
     @property
     def paused(self) -> bool:
@@ -1505,8 +1580,8 @@ class SkyHoverEngine:
 
     def hear(self, text: str) -> None:
         """Words so far, while the user is still speaking. May do one harmless first step."""
-        if self._running or self.settings.mode != "drive" or self._early_done:
-            return
+        if self._running or self.settings.mode != "drive" or self._early_done or self.only_monitor():
+            return  # with one monitor to stay on, opening something needs more care than this
         step = _early_step(text)
         seen, self._early_seen = self._early_seen, step
         if step is None or step != seen:  # heard the same way twice, so not a mishearing
@@ -1574,18 +1649,97 @@ class SkyHoverEngine:
         elif text and wanted and self.settings.speak_answers:
             self.speaker.speak(shorten(end_message(text)))
 
+    async def _switches_off(self, cmd: Command, name: str = "") -> str:
+        """Whether a step restarts the PC, shuts it down or the like, by the button it presses. See power.py."""
+        if cmd.verb == "press":
+            keys = [str(k) for k in cmd.args.get("keys") or ()]
+            if self._menu.risky("+".join(keys)):
+                return "off"
+            if keys not in (["return"], ["enter"], ["space"]):
+                return ""
+        elif cmd.verb in ("type", "open"):
+            text = str(cmd.args.get("text") or "")
+            if cmd.verb == "open" or "\n" in text:
+                if off := power.command_off(text):
+                    return off
+            if cmd.verb == "open" or "\n" not in text:
+                return ""
+        app, title = await asyncio.to_thread(_front_app, self.exclude_hwnds)
+        if cmd.verb in ("press", "type"):  # they press the button the keyboard is on
+            name = (await asyncio.to_thread(focused_control))[1] or ("OK" if power.is_the_dialog(title) else "")
+        return power.switches_off(name, app, title)
+
+    async def _sure(self, kind: str) -> bool:
+        """The question no setting switches off."""
+        what, why, aloud = power.question(kind, self.speaker_language, remote=self._remote)
+        self.cb.on_state("confirm", what)
+        self.spoken_request = f"{aloud} {say('yes_no', self.speaker_language)}"
+        self.are_you_sure = True
+        try:
+            self._said_yes = await self._ask_with_ring(what, why)
+        finally:
+            self.are_you_sure = False
+        if not self._said_yes:
+            self._log("info", f"Not confirmed: {what}")
+            self._problem = f"I didn't {what[:1].lower()}{what[1:]}, because you didn't say yes."
+        return self._said_yes
+
+    async def _serious(self, gate: SafetyGate, cmd: Command, el: UIAElement | None) -> bool:
+        """Ask before paying, signing in or signing, whatever the settings say. False: they said no."""
+        if el is None or serious.only_a_choice(el.role):
+            return True
+        text = cmd.args.get("text")
+        reason = serious.why(gate, _as_element("el_press" if text is None else "el_type", el, cmd.raw, text), el.name)
+        if not reason:
+            return True
+        verdict = Verdict("confirm", reason)
+        verdict.force = True  # type: ignore[attr-defined]
+        shown = _as_element("el_press" if text is None else "el_type", el, cmd.raw, text)
+        self._said_yes = await self._confirm_callback(shown, verdict)
+        if not self._said_yes:
+            self._log("info", "Not confirmed: a sign-in, a signature or a payment")
+            self._problem = f"I stopped before {'filling in' if text is not None else 'pressing'} \"{el.name}\", because you didn't say yes."
+        return self._said_yes
+
+    async def _under_the_keys(self, cmd: Command) -> UIAElement | None:
+        """The control that this typing or key press goes to."""
+        if cmd.verb == "press" and list(cmd.args.get("keys") or ()) not in (["return"], ["enter"], ["space"]):
+            return None
+        if self.hands.beside:
+            spot = self.hands.spot
+            found = (await asyncio.to_thread(controls.shared.at, *spot) or (None,))[0] if spot is not None else None
+        else:
+            found = await asyncio.to_thread(controls.shared.focused)
+        if found is None:
+            return None
+        return UIAElement(found.role, "[PASSWORD FIELD]" if found.password else found.name, 0, 0, found.password, found)
+
     async def _confirm_callback(self, cmd: Command, verdict: Verdict) -> bool:
+        if self._said_yes:
+            return True
+        always = bool(getattr(verdict, "force", False))
+        kind = serious.kind_of(verdict.reason or "") if always else ""
+        if kind == "fields" and not any(el.is_password for el in self._elements):
+            return True  # rows for a table, say. Fields that matter are looked at one by one
+        if always and serious.only_a_choice(str((cmd.args.get("element") or {}).get("role") or "")):
+            always = False
+        filling = kind in ("sign_in", "pay") and "text" in cmd.args and "\n" not in str(cmd.args["text"])
+        form = (kind, *_front_app(self.exclude_hwnds)) if filling else None
+        if form is not None and form in self._may_fill and self.settings.mode == "drive":
+            return True  # they said yes to this form; its button asks again
         if self.settings.mode in ("dry-run", "guide"):
             self._log_cmd("warn", f"would ask: {{}} ({verdict.reason})", cmd)
             return True
-        if self.settings.safety_mode == "yolo" and not (self._pushed or self._remote or self._alone or self._careful):
+        if self.settings.safety_mode == "yolo" and not (always or self._pushed or self._remote or self._alone or self._careful):
             self._log_cmd("warn", f"YOLO auto-allowed: {{}} ({verdict.reason})", cmd)
             return True
         if self.cb.on_approval is None:
             return False
         self.cb.on_state("confirm", f"Approve: {describe_command(cmd)}")
         self.spoken_request = permission(cmd, verdict.reason or "", self.speaker_language)
-        approved = await self._ask_with_ring(_readable(cmd), plain_reason(verdict.reason or "Sensitive action"))
+        approved = await self._ask_with_ring(_readable(cmd), plain_reason(verdict.reason or "Sensitive action", self.speaker_language))
+        if approved and form is not None:
+            self._may_fill.add(form)
         self.cb.on_state("acting" if approved else "paused", "Approved" if approved else "Denied")
         return bool(approved)
 
@@ -1683,6 +1837,11 @@ class SkyHoverEngine:
         def _on_user(kind: str, keycode: int | None, at: float) -> None:
             if killswitch.stopped:
                 return
+            if self.hands.on and kind != "key_up":
+                own = kind not in ("mouse_move", "mouse_drag") and in_own_window(kind, self.exclude_hwnds)
+                where = 0 if own or kind in ("mouse_move", "mouse_drag") else hands.front() if kind == "key_down" else hands.under_pointer()
+                if not own and not is_shortcut(keycode) and not self.hands.used(kind, where, keycode):
+                    return  # they work in another window
             reason = _handle_user_input_event(
                 self.settings.mode,
                 started_at,
@@ -1715,15 +1874,17 @@ class SkyHoverEngine:
         if zoom is not None:
             if self._frame_provider is not None:
                 return _crop(self._frame_provider(seq), zoom)
+            self.cb.on_clear_view()
             return _grab_region(seq, zoom, self._blank_own_area)
         if self._frame_provider is not None:
             frame = self._frame_provider(seq)
         else:
             frame = capture_display_frame(
                 seq=seq,
-                display_mode=str(self._display or self.settings.display_mode),
+                display_mode=self.monitor_wanted(),
                 exclude_hwnds=self.exclude_hwnds,
                 retouch=self._blank_own_area,
+                ready=lambda: self.cb.on_clear_view(),
             )
         if frame.display is not None:
             self.cb.on_display_changed(frame.display)
@@ -1746,6 +1907,7 @@ class SkyHoverEngine:
 
     def _blank_own_area(self, image: Image.Image, display: DisplayGeometry) -> Image.Image:
         """Cover SkyHover's own window in a picture of `display`, so the model does not act on it."""
+        image = self.as_if_uncovered(image, display)
         area = self.own_area
         if area is None or self.settings.hide_from_recordings:
             return image
@@ -1766,7 +1928,8 @@ class SkyHoverEngine:
         if self._frame_provider is not None or sys.platform != "win32":
             return None
         with contextlib.suppress(Exception):
-            shown = _select_display(list_displays(), str(self._display or self.settings.display_mode), self.exclude_hwnds)
+            shown = _select_display(list_displays(), self.monitor_wanted(), self.exclude_hwnds)
+            self.cb.on_clear_view()
             return np.asarray(self._blank_own_area(_grab_display_image(shown), shown))
         return None
 
@@ -1784,17 +1947,29 @@ class SkyHoverEngine:
                 return False
         return True
 
-    def _go_to_display(self) -> None:
-        """Bring the front window of the monitor on the phone forward: that is the one being talked about."""
+    def window_meant(self, display: int = 0) -> tuple[int, str, str]:
+        """(window, program, title) that "this" or "it" means now: the front one, or the one on the phone's monitor."""
         with contextlib.suppress(Exception):
-            shown = next(d for d in list_displays() if int(d.display_id) == self._display)
+            if display and (shown := next((d for d in list_displays() if int(d.display_id) == display), None)):
+                hwnd = top_window_on((int(shown.x), int(shown.y), int(shown.width_pt), int(shown.height_pt)), self.exclude_hwnds)
+                found = next(((h, app, title) for h, title, app in open_windows(self.exclude_hwnds) if h == hwnd), None)
+                if found:
+                    return found
+            if (front := WindowsReader().active_window(self.exclude_hwnds)) is not None:
+                return front
+        return 0, "", ""
+
+    def _go_to_display(self) -> None:
+        """Bring the front window of the monitor on the phone, or of SkyHover's only one, forward: that is the one meant."""
+        with contextlib.suppress(Exception):
+            shown = next(d for d in list_displays() if str(d.display_id) == self.monitor_wanted())
             hwnd = top_window_on((int(shown.x), int(shown.y), int(shown.width_pt), int(shown.height_pt)), self.exclude_hwnds)
             if hwnd and hwnd != int(ctypes.WinDLL("user32").GetForegroundWindow() or 0):
                 _focus_hwnd_windows(hwnd)
                 time.sleep(0.15)
 
     def _ensure_target_focused(self) -> None:
-        if sys.platform != "win32" or not self._last_target_hwnd:
+        if sys.platform != "win32" or not self._last_target_hwnd or self.hands.beside:
             return
         try:
             user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1821,6 +1996,8 @@ class SkyHoverEngine:
         self._controls = []
         self._problem, self._open_failed = "", False
         self._pushed = False
+        self._may_fill.clear()
+        self._menu = power.Menu()
         self._about = None
         feedback_lines: list[str] = []
         usage.begin(self.usage, "scheduled" if self._alone else "jobs")
@@ -1830,7 +2007,16 @@ class SkyHoverEngine:
             self.cb.on_state("thinking", task_text[:60])
             self._log("user", f"> {task_text}")
             self._secret_cmds = []
-            if self._display and self.settings.mode == "drive":
+            self.hands.reset(on=self.settings.own_hands and self.settings.mode == "drive")
+            self._loan = None
+            if self.only_monitor() and self._frame_provider is None and self.its_area() == (0, 0, 0, 0):
+                self._log("error", "The only monitor SkyHover may use is not connected.")
+                end_text = say("no_monitor", self.speaker_language)
+                return
+            if self._frame_provider is None:
+                await asyncio.to_thread(self._note_windows)
+            if (self._display or self.only_monitor()) and self.settings.mode == "drive":
+                await held.go_ahead()
                 await asyncio.to_thread(self._go_to_display)
             self._beside = False
             self._netted = self.settings.keep_way_back and self.settings.mode == "drive" and run is None
@@ -1980,6 +2166,9 @@ class SkyHoverEngine:
                 confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone or self._careful),
                 platform="windows",
             )
+            self._gate = gate
+            gate.request = serious.EVERY_REQUEST
+            self.more.begin()
             backend = self._backend_factory() if live else _NullBackend()
             executor = Executor(backend, SessionClock(), killswitch=self._brake(), live=live)  # type: ignore[arg-type]
             before = asyncio.create_task(asyncio.to_thread(self._picture)) if live else None
@@ -2005,6 +2194,13 @@ class SkyHoverEngine:
                 seen_takes = self.handover.count
                 self._look_again = False
                 self.handover.looked()
+                if self.more.waiting:
+                    task_text, told = self.more.take(task_text, lambda text: hearing.note(text, self._names(), open_names(self.exclude_hwnds)))
+                    self._request = task_text
+                    feedback_lines[:] = [*feedback_lines[-2:], told]
+                    checking, kept_text, idle_since_nudge, zoom = 0, "", False, None
+                    max_turns += 4  # there is more to do now
+                    turn_shapes.clear()
 
                 frame = self._safe_capture(turn, zoom) if zoom else self._safe_capture(turn)
                 zoomed, zoom = zoom is not None, None
@@ -2074,6 +2270,8 @@ class SkyHoverEngine:
                     ctx_text = uia_block + "\n\n" + ctx_text
                 if turn == 1 and (recent := self.screen_cache.history_block()):
                     ctx_text = recent + "\n\n" + ctx_text
+                if live and (place := self.about_the_place()):
+                    ctx_text += "\n\n" + place
                 if self.own_area is not None and not self.settings.hide_from_recordings:
                     ctx_text += (
                         "\n\nThe plain grey box in the picture is SkyHover's own window. Ignore it: clicks go through it, and "
@@ -2299,8 +2497,9 @@ class SkyHoverEngine:
                         await asyncio.sleep(1.0)
 
                 ticker = asyncio.create_task(_show_thinking())
+                replies = self._replies(stream_gen, provider)
                 try:
-                    async for chunk in stream_gen:
+                    async for chunk in replies:
                         if self._killswitch.stopped or self.handover.held or not step_ok or hit_done or look or carry_on or asking or stronger or script_code:
                             break
                         for norm_line in _normalize_chunk(line_buf, chunk, verbatim=lambda: script is not None):
@@ -2309,15 +2508,16 @@ class SkyHoverEngine:
                                 break
                 finally:
                     ticker.cancel()
-                    if (hit_done or look or carry_on or asking or stronger or script_code) and not self._killswitch.stopped:
+                    if (hit_done or look or carry_on or asking or stronger or script_code or self.more.waiting) and not self._killswitch.stopped:
                         provider.keep_warm = True  # the reply is over: keep the session for the next one
+                    await replies.aclose()
                     await stream_gen.aclose()
                     if not is_warm_cli_provider(active_provider_spec):
                         usage.record_timing(provider)
 
                 if turn == 1 and not (force_vision or habit or self.power) and is_warm_cli_provider(active_provider_spec):
                     self._looks.setdefault(self.last_app, collections.deque(maxlen=6)).append(look and zoom is None)
-                if not self._killswitch.stopped and step_ok and not hit_done and not (look or carry_on or asking or stronger or script_code):
+                if not self._killswitch.stopped and step_ok and not hit_done and not (look or carry_on or asking or stronger or script_code or self.more.waiting):
                     for norm_line in _normalize_chunk(line_buf, "", flush=True, verbatim=lambda: script is not None):
                         await _handle_streamed_line(norm_line)
                     for parsed in parser.flush():
@@ -2366,6 +2566,17 @@ class SkyHoverEngine:
                         if done_one:
                             hit_done = True
                             break
+
+                if self.more.waiting and not self._killswitch.stopped and not self.handover.held:
+                    done_text = said = ""  # whatever was planned after this, the job has changed
+                    checked = ("", "")
+                    if recorded and recorded[-1].split(" ", 1)[0] == "done":
+                        recorded.pop()
+                    if not any(c.verb not in ("task", "note", "say", "done") for c in turn_cmds[:-1]):
+                        turn -= 1
+                    if script_code:
+                        feedback_lines.append("Your script was not run.")
+                    continue
 
                 if not self._killswitch.stopped and not hit_done and (self._look_again or self.handover.count != seen_takes):
                     # The user did something in the meantime: what the model saw is out of date
@@ -2494,7 +2705,10 @@ class SkyHoverEngine:
                     if pending and (wait_helpers or not turn_cmds):
                         self.cb.on_state("thinking", "Waiting for helpers")
                         self.cb.on_activity("step", {"text": "Waiting for helpers"})
-                        await asyncio.wait(pending, timeout=HELPER_WAIT_S)
+                        until = time.monotonic() + HELPER_WAIT_S
+                        while pending and time.monotonic() < until and not self.more.waiting:
+                            _done, left = await asyncio.wait(pending, timeout=0.5)
+                            pending = list(left)
                     if not turn_cmds:
                         helper_rounds += 1
                         if helper_rounds <= MAX_HELPER_ROUNDS:
@@ -2551,6 +2765,8 @@ class SkyHoverEngine:
                             self.cb.on_activity("step", {"text": "Checking the result"})
                             continue
                 if hit_done:
+                    if not self.more.close():
+                        continue  # they said something just now
                     done_text = done_text or kept_text
                     done_seen = True
                     ok = True
@@ -2582,6 +2798,11 @@ class SkyHoverEngine:
                     await run.wait()  # finished early: say nothing until the user has
                 except asyncio.CancelledError:
                     pass
+            if self._loan is not None:
+                with contextlib.suppress(Exception):
+                    await self._pay_back()
+            self.hands.on = False
+            self.cb.on_pointer(0, 0, "gone")
             if monitor is not None:
                 try:
                     monitor.stop()
@@ -2597,7 +2818,9 @@ class SkyHoverEngine:
                                 self.memory.record_task(task_text, summary, app=last_app)
                         except Exception:
                             pass
-                self._running = False
+                if late := self.more.end():
+                    self.cb.on_activity("late", {"texts": late})
+                self._running, self._gate = False, None
                 self._early_done = []
                 if model_ran:
                     if own_plan or not self.job.open_steps() or not self.job.model:
@@ -2699,7 +2922,7 @@ class SkyHoverEngine:
                 await asyncio.sleep(0.05)
             self._look_again = True
             return False
-        if self._beside and self.handover.used_within(20):
+        if self._beside and self.handover.used_within(20) and not self.hands.on:
             # So far this went on beside the user's own work. Do not grab the mouse from their hand
             self.spoken_request = say("need_mouse", self.speaker_language) + " " + say("yes_no", self.speaker_language)
             self.cb.on_state("confirm", "Use the mouse?")
@@ -2769,6 +2992,7 @@ class SkyHoverEngine:
             confirmations=(self.settings.safety_mode == "safety" or self._remote or self._alone or self._careful),
             platform="windows",
         )
+        gate.request = serious.EVERY_REQUEST
         backend = self._backend_factory() if live else _NullBackend()
         executor = Executor(backend, SessionClock(), killswitch=self._brake(), live=live)  # type: ignore[arg-type]
         mapping = Mapping.for_frame(frame)
@@ -2805,7 +3029,9 @@ class SkyHoverEngine:
     ) -> tuple[bool, bool]:
         """Validate and execute one command. Returns (ok, hit_done)."""
         await held.go_ahead()
-        self._began_typing = False
+        self._began_typing = self._said_yes = False
+        if self.more.waiting and not self._killswitch.stopped:
+            return False, False  # the job has just changed: this step may be the wrong one
         if self._killswitch.stopped:
             self._log_cmd("warn", "Stopped before '{}': " + str(self._killswitch.reason), cmd)
             return False, False
@@ -2816,9 +3042,11 @@ class SkyHoverEngine:
             target = str(cmd.args.get("target") or "")
             self.cb.on_activity("step", {"text": _step_text(cmd)})
             if live:
-                res = _focus_window_windows(target, self.exclude_hwnds)
-                if res:
-                    self._log("act", f"[drive] focused {res}")
+                found = _window_called(target, self.exclude_hwnds)
+                if found is not None and not await self._go_to(found[0]):
+                    return False, False
+                if found is not None:
+                    self._log("act", f"[drive] focused {found[1]}")
                 else:
                     self._log("warn", f"focus: no open window matching '{target}'")
             else:
@@ -2828,13 +3056,24 @@ class SkyHoverEngine:
         if cmd.verb == "control":
             return await self._use_control(cmd, gate=gate, executor=executor, mapping=mapping, frame=frame, mode=mode, context=context, live=live)
 
-        self._about = self._spot(cmd, mapping, self._element_at(cmd)) if live and cmd.verb in ("click", "double", "drag") else None
+        listed = under = self._element_at(cmd) if cmd.verb in ("click", "double") else None
+        if live and under is None and cmd.verb in ("click", "double"):  # the model works from the picture, so ask Windows
+            under = await self._under(cmd, mapping)
+        self._about = self._spot(cmd, mapping, under) if live and cmd.verb in ("click", "double", "drag") else None
+        if live and (under is not None or cmd.verb in ("press", "type", "open")):
+            off = await self._switches_off(cmd, under.name if under is not None else "")
+            if off and not await self._sure(off):
+                return False, False
+        if live and under is None and cmd.verb in ("type", "press"):
+            if not await self._serious(gate, cmd, await self._under_the_keys(cmd)):
+                return False, False
+        elif live and under is not None and not await self._serious(gate, cmd, under):
+            return False, False
         verdict = await gate.check(cmd, frame, context)
-        under = self._element_at(cmd) if verdict.action == "allow" and cmd.verb in ("click", "double") else None
-        if under is not None:
+        if under is not None and verdict.action == "allow":
             verdict = await gate.check(_as_element("el_press", under, cmd.raw), frame, context)  # its name may be "Delete"
-            if cmd.args.get("button", "left") == "left":
-                cmd.args["named"] = self._named(cmd.verb, under)
+            if listed is not None and cmd.args.get("button", "left") == "left":
+                cmd.args["named"] = self._named(cmd.verb, listed)
         if verdict.action == "deny":
             self._log_cmd("error", f"DENIED: {{}} ({verdict.reason})", cmd)
             self._problem = (
@@ -2876,12 +3115,17 @@ class SkyHoverEngine:
             target = str(cmd.args.get("text") or "")
             self.cb.on_activity("step", {"text": _step_text(cmd)})
             if live:
+                was_front = hands.front()
+                if self._frame_provider is None:
+                    await asyncio.to_thread(self._note_windows)
                 try:
                     msg = _safe_open_windows(target, self.exclude_hwnds)
                     self._log("act", f"[drive] {msg}")
                 except Exception as exc:
                     self._log("error", f"open failed: {exc}")
                     self._problem, self._open_failed = str(exc), True
+                    return False, False
+                if self._frame_provider is None and not await self._settle_open(was_front):
                     return False, False
             else:
                 self._log("act", f"[{mode}] would open {target!r}")
@@ -2914,7 +3158,14 @@ class SkyHoverEngine:
                 if cmd.verb == "type":
                     self._note_if_password(cmd)
                 if cmd.verb == "type" and len(str(cmd.args.get("text") or "")) > FAST_PASTE_THRESHOLD:
-                    label, err = await _paste_text_windows(str(cmd.args.get("text") or ""), executor, frame)
+                    label = "typed the text"
+
+                    async def _paste() -> str | None:
+                        nonlocal label
+                        label, problem = await _paste_text_windows(str(cmd.args.get("text") or ""), executor, frame)
+                        return problem
+
+                    err = await self._hand([cmd], executor, frame, work_through=_paste)
                     if err:
                         extra = f" ({self._killswitch.reason})" if err == "stopped by kill switch" and self._killswitch.reason else ""
                         self._log_cmd("error", f"Failed '{{}}': {err}{extra}", cmd)
@@ -2924,10 +3175,12 @@ class SkyHoverEngine:
                     a = cmd.args
                     ends = [(a[x], a[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2")) if x in a and y in a]
                     with _clicks_pass_through(self.exclude_hwnds, [mapping.to_global(x, y) for x, y in ends]):
-                        res = await executor.execute(cmd, frame)
-                    if res.error:
-                        extra = f" ({self._killswitch.reason})" if res.error == "stopped by kill switch" and self._killswitch.reason else ""
-                        self._log_cmd("error", f"Failed '{{}}': {res.error}{extra}", cmd)
+                        err = await self._hand([cmd], executor, frame, control=under.control if under is not None else None)
+                    if err:
+                        extra = f" ({self._killswitch.reason})" if err == "stopped by kill switch" and self._killswitch.reason else ""
+                        self._log_cmd("error", f"Failed '{{}}': {err}{extra}", cmd)
+                        if "monitor I may" in err:  # the model can find another way
+                            self._problem, self._open_failed = f"Not done: {err}.", True
                         return False, False
                     self._log_cmd("act", "[drive] {}", cmd)
             finally:
@@ -2966,6 +3219,14 @@ class SkyHoverEngine:
             and el.control.rect[0] <= gx < el.control.rect[2] and el.control.rect[1] <= gy < el.control.rect[3]
         ]  # fmt: skip
         return min(hits, key=lambda e: (e.control.rect[2] - e.control.rect[0]) * (e.control.rect[3] - e.control.rect[1]), default=None)
+
+    async def _under(self, cmd: Command, mapping: Mapping) -> UIAElement | None:
+        """The same, asked of Windows right now, for when there is no list of controls."""
+        gx, gy = mapping.to_global(cmd.args.get("x", 0), cmd.args.get("y", 0))
+        found = await asyncio.to_thread(controls.shared.at, int(gx), int(gy))
+        if found is None or found[1] == os.getpid() or not found[0].name or found[0].password or found[0].role == "Document":
+            return None
+        return UIAElement(found[0].role, found[0].name, int(cmd.args.get("x", 0)), int(cmd.args.get("y", 0)), control=found[0])
 
     def _named(self, op: str, el: UIAElement) -> str:
         """How a workflow refers to a control: by name, kind and, among twins, position."""
@@ -3013,6 +3274,10 @@ class SkyHoverEngine:
         if el.name:
             cmd.args["named"] = self._named(op, el)
         self._about = self._spot(cmd, mapping, el) if live else None
+        if live and text is None and (off := await self._switches_off(cmd, el.name)) and not await self._sure(off):
+            return False, False
+        if live and not await self._serious(gate, cmd, el):
+            return False, False
         verdict = await gate.check(_as_element("el_press" if text is None else "el_type", el, cmd.raw, text), frame, context)
         if verdict.action != "allow" and (live or verdict.action == "deny"):
             self._log_cmd("error", f"DENIED: {{}} ({verdict.reason})", cmd)
@@ -3041,6 +3306,8 @@ class SkyHoverEngine:
                 self._log_cmd("act", "[drive] {}", cmd)
                 return True, False
             spot = await asyncio.to_thread(controls.shared.where, control)
+            if spot is None and self.hands.beside:  # covered by the user's own window, which is fine
+                spot = await asyncio.to_thread(controls.shared.where, control, True)
             if spot is None:
                 if op in ("click", "double") and await asyncio.to_thread(controls.shared.activate, control):
                     self._log_cmd("act", "[drive] {} (directly)", cmd)
@@ -3052,20 +3319,24 @@ class SkyHoverEngine:
             if op == "set":
                 lines.append("press ctrl+a")
             here = Frame(b"", 100, 100, 0.0, display=DisplayGeometry(0, spot[0] - 50.0, spot[1] - 50.0, 100.0, 100.0, 1.0, False))
-            error: str | None = None
-            with _clicks_pass_through(self.exclude_hwnds, [spot]):
-                for line in lines:
-                    step = parse_line(line)
-                    assert isinstance(step, Command)
-                    error = error or (await executor.execute(step, here)).error
-            if not error and text == "":
-                error = (await executor.execute(parse_line("press delete"), here)).error if op == "set" else None
-            elif not error and text is not None:
+            steps = [step for line in lines if isinstance(step := parse_line(line), Command)]
+            if text == "" and op == "set":
+                steps += [step for step in [parse_line("press delete")] if isinstance(step, Command)]
+            typing = Command("type", {"text": text}, "type") if text else None
+
+            async def _all() -> str | None:
+                for step in steps:
+                    if problem := (await executor.execute(step, here)).error:
+                        return problem
+                if typing is None:
+                    return None
                 await asyncio.sleep(0.05)
-                if len(text) > FAST_PASTE_THRESHOLD and not el.is_password:
-                    _label, error = await _paste_text_windows(text, executor, here)
-                else:
-                    error = (await executor.execute(Command("type", {"text": text}, "type"), here)).error
+                if len(text or "") > FAST_PASTE_THRESHOLD and not el.is_password:
+                    return (await _paste_text_windows(text or "", executor, here))[1]
+                return (await executor.execute(typing, here)).error
+
+            with _clicks_pass_through(self.exclude_hwnds, [spot]):
+                error = await self._hand([*steps, *([typing] if typing else [])], executor, here, control=control, work_through=_all)
             if error:
                 self._log_cmd("error", f"Failed '{{}}': {error}", cmd)
                 self._problem = f'I couldn\'t use "{el.name}": {error}.'

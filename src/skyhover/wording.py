@@ -6,6 +6,8 @@ import re
 
 from freefall.commands import Command
 
+from . import serious
+
 _EN_FR: dict[str, tuple[str, str]] = {
     "done": ("Done.", "C'est fait."),
     "done_checked": ("Done, and I checked it.", "C'est fait, et j'ai vérifié."),
@@ -32,6 +34,9 @@ _EN_FR: dict[str, tuple[str, str]] = {
     "which_one": ("Which one do you mean?", "Lequel veux-tu dire ?"),
     "say_number": ("Say a number, or none of these.", "Dis un numéro, ou aucun."),
     "need_mouse": ("The rest of this needs the mouse and keyboard. Is now a good time?", "Pour la suite, il me faut la souris et le clavier. C'est un bon moment ?"),
+    "bring_over": ("{app} is on another monitor. Move it to mine?", "{app} est sur un autre écran. Je le déplace sur le mien ?"),
+    "no_monitor": ("The monitor I may use is switched off or not connected. You can change it in Settings, Behaviour.",
+                   "L'écran que je peux utiliser est éteint ou débranché. Tu peux le changer dans les réglages, Behaviour."),
     "use_tool": ("May I use {what}?", "Est-ce que je peux utiliser {what} ?"),
     "use_app": ("May I use {app} for this job?", "Est-ce que je peux utiliser {app} pour ça ?"),
     "you_have_it": ("You have control. Tell me to carry on when you're done.", "Tu as la main. Dis-moi de continuer quand tu as fini."),
@@ -146,8 +151,10 @@ def guidance_switch(text: str) -> bool | None:
 # Permission ---------------------------------------------------------------------------------
 
 
-def plain_reason(reason: str) -> str:
+def plain_reason(reason: str, lang: str = "en") -> str:
     """The safety check's reason for people."""
+    if words := serious.plain(reason, lang):
+        return words
     low = reason.lower()
     if "quit" in low or "close" in low:
         return "This closes something."
@@ -177,5 +184,5 @@ def permission(cmd: Command, reason: str, lang: str) -> str:
     why = plain_reason(reason)
     if fr:
         why = {"This closes something.": "Ça ferme quelque chose.",
-               "This may delete, send or change something.": "Ça peut supprimer, envoyer ou changer quelque chose."}.get(why, "")  # fmt: skip
+               "This may delete, send or change something.": "Ça peut supprimer, envoyer ou changer quelque chose."}.get(why, serious.plain(reason, lang))  # fmt: skip
     return " ".join(filter(None, (f"Est-ce que je peux {what} ?" if fr else f"May I {what}?", why, say("yes_no", lang))))

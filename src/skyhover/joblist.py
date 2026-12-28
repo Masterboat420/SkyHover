@@ -73,6 +73,14 @@ class JobList:
             self._changed()
         return found
 
+    def extend(self, id: int, more: str) -> Waiting | None:
+        """The rest of a request that is still waiting."""
+        found = next((w for w in self.items if w.id == id), None)
+        if found is not None:
+            found.text = f"{found.text.rstrip(' .')} {more.strip()}"
+            self._changed()
+        return found
+
     def move(self, id: int, by: int) -> None:
         at = next((n for n, w in enumerate(self.items) if w.id == id), None)
         if at is None:

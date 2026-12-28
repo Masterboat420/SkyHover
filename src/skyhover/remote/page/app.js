@@ -74,6 +74,7 @@ function hear(m) {
   else if (m.t === "heard") heard(m.text);
   else if (m.t === "hearing") { if (mic?.open) tell(m.text, false, 8000); }
   else if (m.t === "ears") earsAre(m.on, m.why);
+  else if (m.t === "hush") ear?.node.port.postMessage("hush"); // somebody cut in
 }
 
 document.addEventListener("visibilitychange", () => (document.hidden ? (stopMic(false), own?.abort(), say("view", { on: false })) : look()));

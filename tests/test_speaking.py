@@ -170,7 +170,8 @@ def test_a_question_without_done_is_asked_once(app, talk):  # noqa: F811
     talk.settings.eyes_free = True
     talk.ask("send this to Dana", 'say "What is her email address?"\n', 'say "What is her email address?"\n')
     _settled(app, talk)
-    assert talk.heard == ["<heard>", "What is her email address?"] and len(talk.model.prompts) == 1 and talk.opened == [1]
+    # In either order: this pretend model answers faster than the short sound starts
+    assert sorted(talk.heard) == ["<heard>", "What is her email address?"] and len(talk.model.prompts) == 1 and talk.opened == [1]
 
 
 def test_typed_requests_do_not_open_the_microphone(app, talk):  # noqa: F811

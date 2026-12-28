@@ -46,7 +46,8 @@ component), math, print, mm(v) and inch(v) to convert to the API's centimetres, 
 - First look: print the components, bodies, bounding boxes and joints that matter before changing a design you did not make.
 - Build in small steps, one script per plan step, and print counts and positions that prove the step worked.
 - Work out positions with math. Name every component and body. Put moving parts in their own components \
-(root.occurrences.addNewComponent) and join them with asBuiltJoints or joints.
+(root.occurrences.addNewComponent) and join them with asBuiltJoints or joints. A Part Design document holds one \
+component only: use separate named bodies there, or ask before opening an assembly.
 - Solids are quick with adsk.fusion.TemporaryBRepManager.get() (createBox, createCylinderOrCone, createSphere, \
 booleanOperation); in a parametric design add them inside a base feature: bf = comp.features.baseFeatures.add(); \
 bf.startEdit(); comp.bRepBodies.add(body, bf); bf.finishEdit().

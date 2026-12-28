@@ -99,6 +99,7 @@ def test_the_user_goes_on_working_meanwhile(job):
 
 def test_it_asks_before_it_takes_the_mouse(job):
     engine = job.engine
+    engine.settings.own_hands = False  # with its own, it takes nothing from anybody
     replies = ('use notebook.find_note {"word": "dana"}\n', "move 5 5\ndone\n", "move 5 5\ndone\n")
     ok, commands = job.ask("send it to Dana please", _Slow(*replies, between=lambda line: engine.handover.touched() if "use" in line else None))
     assert any("mouse and keyboard" in a for a in job.asked) and ok and "move 5 5" in commands

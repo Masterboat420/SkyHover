@@ -14,7 +14,7 @@ import sys
 import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Callable, Sequence
 
 from freefall.act.mapping import Mapping
 
@@ -104,7 +104,25 @@ def _process_name_for_pid(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+def process_of(hwnd: int) -> int:
+    pid = wintypes.DWORD(0)
+    if sys.platform == "win32":
+        ctypes.WinDLL("user32").GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    return int(pid.value)
+
+
+# While SkyHover works beside the user, or on one monitor only, the window in front may not be the one it works in
+chooser: Callable[[int], int] | None = None
+others: Callable[[], Sequence[int]] = tuple  # the user's own windows then
+
+
 def _find_target_hwnd(exclude_hwnds: Sequence[int] = ()) -> int:
+    """The window that counts as the active one for SkyHover."""
+    found = _in_front(exclude_hwnds)
+    return found if chooser is None else chooser(found)
+
+
+def _in_front(exclude_hwnds: Sequence[int] = ()) -> int:
     if sys.platform != "win32":
         return 0
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -139,11 +157,11 @@ def _find_target_hwnd(exclude_hwnds: Sequence[int] = ()) -> int:
     return 0
 
 
-def open_names(exclude_hwnds: Sequence[int] = ()) -> list[str]:
-    """What people call the open windows: the program's own name, as its title or its file gives it."""
+def open_windows(exclude_hwnds: Sequence[int] = ()) -> list[tuple[int, str, str]]:
+    """(window, title, program) of the ordinary open windows, the front one first."""
     if sys.platform != "win32":
         return []
-    user32, names = ctypes.WinDLL("user32"), []
+    user32, found = ctypes.WinDLL("user32"), []
 
     def _see(hwnd, _param) -> bool:
         cloaked, title = wintypes.DWORD(0), ctypes.create_unicode_buffer(300)
@@ -156,13 +174,20 @@ def open_names(exclude_hwnds: Sequence[int] = ()) -> list[str]:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value == os.getpid():
             return True
-        parts = [p.strip() for p in re.split(r"\s+[-\u2013\u2014|]\s+", title.value)]
-        program = re.sub(r"\.exe$", "", _process_name_for_pid(pid.value), flags=re.I)
-        names.extend(p for p in (parts[-1], program) if 3 < len(p) <= 30)
+        found.append((int(hwnd), title.value, re.sub(r"\.exe$", "", _process_name_for_pid(pid.value), flags=re.I)))
         return True
 
     kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows(kind(_see), 0)
+    return found
+
+
+def open_names(exclude_hwnds: Sequence[int] = ()) -> list[str]:
+    """What people call the open windows: the program's own name, as its title or its file gives it."""
+    names = []
+    for _hwnd, title, program in open_windows(exclude_hwnds):
+        parts = [p.strip() for p in re.split(r"\s+[-\u2013\u2014|]\s+", title)]
+        names += [p for p in (parts[-1], program) if 3 < len(p) <= 30]
     return list({n.lower(): n for n in reversed(names)}.values())
 
 
@@ -265,7 +290,7 @@ def extract_foreground_uia(
         window_title=title.value,
         window_rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
     )
-    for control in shared.read([*popups(hwnd, exclude_hwnds), hwnd], budget_ms=budget_ms):
+    for control in shared.read([*popups(hwnd, [*exclude_hwnds, *others()]), hwnd], budget_ms=budget_ms):
         spot = mapping.to_shot(*control.centre) if mapping is not None else control.centre
         if spot is not None:
             name = "[PASSWORD FIELD]" if control.password else control.name

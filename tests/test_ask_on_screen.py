@@ -200,7 +200,7 @@ def test_the_choices_are_on_the_island_and_on_the_screen(app, ui, open_choice): 
     assert answer.result(2) == Answer(pick=1) and not ui.island.confirming
     ui.engine.cb.on_marks([], 0)
     app.processEvents()
-    assert not ui.rings.isVisible() and not ui.rings.badges and len(ui.engine.exclude_hwnds) == 3
+    assert not ui.rings.isVisible() and not ui.rings.badges and len(ui.engine.exclude_hwnds) == 4  # island, marks, settings and pointer
 
 
 @pytest.mark.parametrize("said, wants", [

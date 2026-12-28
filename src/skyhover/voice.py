@@ -13,6 +13,8 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from . import hearing, sound
+from .cut_in import begins, cuts_in
 from .screenreader import ScreenReader
 from .turn_end import shared as shared_turn_end
 
@@ -37,8 +39,7 @@ class AudioDeviceInfo:
 def list_input_devices() -> list[AudioDeviceInfo]:
     """Enumerate Windows input devices, prioritizing WASAPI over DirectSound/MME."""
     try:
-        import sounddevice as sd
-
+        sd = sound.library()
         apis = list(sd.query_hostapis())
         devices = list(sd.query_devices())
     except Exception:
@@ -154,6 +155,7 @@ class VoiceRecorder:
 
     def __init__(self) -> None:
         self._stream = None
+        self._use: object = None
         self._chunks: list[np.ndarray] = []
         self._lock = threading.Lock()
         self._recording = False
@@ -247,11 +249,13 @@ class VoiceRecorder:
         on_level: Callable[[float], None] | None = None,
     ) -> str:
         """Open input stream at native rate (int16 with float32 fallback). Returns device label."""
-        import sounddevice as sd
-
         with self._lock:
             if self._recording:
                 return self.active_device_name
+        return sound.opened(lambda sd, use: self._open(sd, use, device_name, on_level))
+
+    def _open(self, sd, use: object, device_name: str, on_level: Callable[[float], None] | None) -> str:
+        with self._lock:
             self._chunks = []
             self.frames_received = 0
             self.peak_level = 0
@@ -286,6 +290,7 @@ class VoiceRecorder:
 
         last_err: Exception | None = None
         for dtype, is_float in (("int16", False), ("float32", True)):
+            stream = None
             try:
                 stream = sd.InputStream(
                     device=dev_idx,
@@ -295,7 +300,7 @@ class VoiceRecorder:
                     callback=_make_cb(is_float),
                 )
                 with self._lock:
-                    self._stream = stream
+                    self._stream, self._use = stream, use
                     self._is_float = is_float
                     self.sample_rate = sr
                     self.active_device_name = info.name if info is not None else label
@@ -306,7 +311,12 @@ class VoiceRecorder:
                 last_err = exc
                 with self._lock:
                     self._recording = False
-                    self._stream = None
+                    mine, self._stream = self._stream is stream, None
+                if stream is not None and mine:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         raise RuntimeError(f"Could not open mic '{label}' at {sr} Hz: {last_err}")
 
     def stop_and_get_pcm(self) -> tuple[bytes, int, int, int, str]:
@@ -315,7 +325,7 @@ class VoiceRecorder:
             if not self._recording:
                 return b"", self.sample_rate, 0, 0, self.active_device_name
             self._recording = False
-            stream = self._stream
+            stream, use = self._stream, self._use
             self._stream = None
             chunks = self._chunks
             self._chunks = []
@@ -329,6 +339,7 @@ class VoiceRecorder:
                 stream.close()
             except Exception:
                 pass
+            sound.done(use)
         pcm, peak = _to_int16_bytes(chunks, is_float)
         self.peak_level = peak
         return pcm, sr, frames, peak, name
@@ -341,10 +352,69 @@ class VoiceRecorder:
 
 
 def understand(pcm: bytes, rate: int = SAMPLE_RATE) -> str:
-    """Speech as text, on this PC."""
+    """Speech as text, on this PC. Words it was not sure of are noted for the model, see hearing.py."""
     from .compat import local_speech, speech_model
 
-    return local_speech()._run(speech_model(), pcm, rate).strip()
+    mod, spec = local_speech(), speech_model()
+    try:
+        with mod._lock:
+            model = mod._model
+            found = _read_closely(model, pcm, rate) if model is not None and model.spec == spec else None
+    except Exception:
+        found = None  # the plain way still works
+    if found is None:
+        return mod._run(spec, pcm, rate).strip()
+    hearing.unsure_of(*found)
+    return found[0]
+
+
+UNSURE = 0.6  # from a test with 132 generated sentences in noise: about half of the words below this were wrong
+
+
+def understand_timed(pcm: bytes, rate: int = SAMPLE_RATE) -> list[tuple[str, float]]:
+    """Each word with the second it begins at. Empty if this speech model cannot tell."""
+    from .compat import local_speech, speech_model
+
+    mod, spec = local_speech(), speech_model()
+    with mod._lock:
+        if mod._model is None or mod._model.spec != spec or (heard := _heard_closely(mod._model, pcm, rate)) is None:
+            return []
+    words: list[tuple[str, float]] = []
+    for token, at in zip(heard.tokens or [], heard.timestamps or []):
+        if token[:1] in (" ", "\u2581") or not words:
+            words.append((token.lstrip(" \u2581"), float(at)))
+        else:
+            words[-1] = (words[-1][0] + token, words[-1][1])
+    return words
+
+
+def _read_closely(model, pcm: bytes, rate: int) -> tuple[str, list[str]] | None:
+    """(text, the words it was least sure of), in the same time and with the same words as the plain way."""
+    heard = _heard_closely(model, pcm, rate)
+    return None if heard is None else (str(heard.text).strip(), shaky_words(heard.tokens or [], heard.logprobs or []))
+
+
+def _heard_closely(model, pcm: bytes, rate: int):
+    if model.options:  # another kind of speech model
+        return None
+    wave = np.frombuffer(pcm[: len(pcm) // 2 * 2], np.int16).astype(np.float32) / 32768
+    if rate != SAMPLE_RATE and len(wave):
+        at = np.arange(int(len(wave) * SAMPLE_RATE / rate)) * rate / SAMPLE_RATE
+        wave = np.interp(at, np.arange(len(wave)), wave).astype(np.float32)
+    if len(wave) < SAMPLE_RATE // 10:
+        return None
+    return model.asr.with_timestamps().recognize(wave, sample_rate=SAMPLE_RATE)
+
+
+def shaky_words(tokens: list[str], logprobs: list[float]) -> list[str]:
+    words: list[list] = []
+    for token, logprob in zip(tokens, logprobs):
+        if token[:1] in (" ", "\u2581") or not words:
+            words.append([token.lstrip(" \u2581"), logprob])
+        else:
+            words[-1][0] += token
+            words[-1][1] = min(words[-1][1], logprob)
+    return [w for word, least in words if least < np.log(UNSURE) and (w := word.strip(" .,;:!?\"")) and any(c.isalnum() for c in w)]
 
 
 def test_microphone(device_name: str = "", duration_s: float = 1.5) -> tuple[bool, str]:
@@ -407,14 +477,18 @@ class _VADState:
         min_speech_ms: int = 350,
         pre_roll_ms: int = 350,
         trigger_ms: int = 90,
-        max_utterance_s: float = 20.0,
+        max_utterance_s: float = 28.0,
+        long_s: float = 18.0,
     ) -> None:
         self.sample_rate = max(1, int(sample_rate))
         self.silence_samples = int(self.sample_rate * silence_ms / 1000.0)
         self.min_speech_samples = int(self.sample_rate * min_speech_ms / 1000.0)
         self.pre_roll_samples = int(self.sample_rate * pre_roll_ms / 1000.0)
         self.trigger_samples = int(self.sample_rate * trigger_ms / 1000.0)
-        self.max_samples = int(self.sample_rate * max_utterance_s)
+        self.max_samples = int(self.sample_rate * max_utterance_s)  # the speech model is made for at most this much at once
+        self.long_samples = int(self.sample_rate * long_s)  # from here on, any breath will do to read a part of it
+        self.breath_samples = int(self.sample_rate * PAUSE_MS / 1000.0)
+        self.cut = False  # the last utterance handed over was only a part: they had not finished
 
         self.noise_floor = 0.004
         self._calib_samples = 0
@@ -446,6 +520,14 @@ class _VADState:
     def forget(self) -> None:
         self.is_speaking = False
         self._reset_utterance()
+
+    def begin_with(self, sound: np.ndarray) -> None:
+        """Somebody is speaking already, and this is what they said so far."""
+        self._reset_utterance()
+        self.is_speaking = True
+        self.utterance_id += 1
+        self._calib_samples = self._calib_target
+        self._utterance, self._utterance_len, self._speech_len = [sound], sound.size, sound.size
 
     def _reset_utterance(self) -> None:
         self.silence_samples = self._usual_silence
@@ -522,7 +604,10 @@ class _VADState:
         else:
             self._silence_len += arr.size
 
-        if self._silence_len >= self.silence_samples or self._utterance_len >= self.max_samples:
+        over = self._silence_len >= self.silence_samples
+        part = self._utterance_len >= self.max_samples or (self._utterance_len >= self.long_samples and self._silence_len >= self.breath_samples)
+        if over or part:
+            self.cut = not over
             emitted: bytes | None = None
             if self._speech_len >= self.min_speech_samples:
                 pcm = np.concatenate(self._utterance, axis=0).astype(np.int16).tobytes()
@@ -595,8 +680,9 @@ class _LiveReader:
             vad.wait_for(how_long(self.usual_ms, finished, sure))
             (self.on_pause if finished and (sure is None or sure >= UNLIKELY) else self.on_partial)(text)
         elif self.along and self.clock() >= self._next:
+            began = self.clock()
             text = self.transcribe(vad.so_far())
-            self._next = self.clock() + LIVE_EVERY_S
+            self._next = self.clock() + max(LIVE_EVERY_S, self.clock() - began)  # a long one takes longer to read
             if text and vad.progress()[0] == utterance:
                 self.on_partial(text)
 
@@ -607,9 +693,23 @@ class _LiveReader:
         return self._paused[2]
 
 
+JOIN_S = 3.0  # going on this soon after a request is probably still about it
+KEPT_S = 1.5  # after a part of something long, this much quiet means that was the end
+MOST_PARTS = 6
+ECHO_KEPT_S, ECHO_HEARD_S, LOOK_EVERY_S = 6.0, 4.0, 0.8  # listening for somebody else under SkyHover's voice
+
+
 class Ears:
     """Turns a stream of sound into finished requests. Where the sound comes from, a microphone here or a
     phone, is up to the caller: it calls `feed` with 16-bit samples of one channel.
+
+    Something long is read in parts and handed over as one. `on_goes_on` gets the words instead of
+    `on_transcript` when they began within a moment of the last ones; `after` is when those ended, if
+    another microphone heard them.
+
+    While SkyHover speaks (`muted`), nothing counts as said, unless `saying` has its words: then somebody
+    can cut in. `on_cut_in` is called at once, to silence it, and `on_over` gets the finished sentence.
+    `cut_if` can want more, such as the name. See cut_in.py.
 
     With the live callbacks, `on_partial` gets the words so far while the user speaks, `on_pause` the likely
     whole sentence at a short pause, and `on_resume` means they went on after that. `on_transcript` is always
@@ -630,13 +730,34 @@ class Ears:
         on_partial: Callable[[str], None] | None = None,
         on_pause: Callable[[str], None] | None = None,
         on_resume: Callable[[], None] | None = None,
+        on_goes_on: Callable[[str], None] | None = None,
+        on_cut_in: Callable[[], None] | None = None,
+        on_over: Callable[[str], None] | None = None,
+        cut_if: Callable[[str], bool] = lambda _text: True,
+        timed: Callable[[bytes, int], list[tuple[str, float]]] = understand_timed,
+        after: float = float("-inf"),
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.rate, self.muted = rate, False
+        self.saying = ""  # what SkyHover says right now
+        self._on_cut_in, self._on_over, self._cut_if, self._timed = on_cut_in, on_over, cut_if, timed
+        self._echo: collections.deque[np.ndarray] = collections.deque()  # the last seconds under its voice
+        self._echo_len = self._echo_all = 0  # samples kept, and all since it began to speak
+        self._loud_at = float("-inf")
+        self._next_look = 0.0
+        self._cut_at: int | None = None  # where in it somebody else began
+        self._over = False  # the current utterance began under its voice
+        self._clock, self._ended, self._soon = clock, after, False
+        self._on_goes_on = on_goes_on
+        self._parts: list[str] = []  # of something long, read so far
+        self._part_at, self._part_soon = 0.0, False
         self.vad = _VADState(sample_rate=rate, silence_ms=silence_ms)
         self._transcribe = transcribe
         self._on_transcript, self._on_transcribing, self._on_error = on_transcript, on_transcribing, on_error
-        self._queue: queue.Queue[tuple[bytes, int, int] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[bytes, int, int, bool, bool, bool] | None] = queue.Queue()
         along = on_partial is not None
+        self._joins = along  # not while waiting for the name: a television never stops talking
+        on_partial, on_pause = self._whole(on_partial), self._whole(on_pause)
         if turn is not None:  # reading along is needed to weigh a pause, even if nobody wants the words yet
             on_partial, on_pause = on_partial or (lambda _t: None), on_pause or (lambda _t: None)
         self._live = _LiveReader(
@@ -645,17 +766,65 @@ class Ears:
         )  # fmt: skip
         threading.Thread(target=self._work, name="skyhover-ears", daemon=True).start()
 
+    def _whole(self, tell: Callable[[str], None] | None) -> Callable[[str], None] | None:
+        """The words so far, with the parts that were read before."""
+        return None if tell is None else lambda text: tell(" ".join([*self._parts, text]) if text else text)
+
     def feed(self, chunk: np.ndarray) -> tuple[float, bool]:
         """(level from 0 to 1, whether someone is speaking)"""
         if self.muted:
+            self._ended = float("-inf")  # SkyHover said something in between
+            if self.saying and self._on_cut_in is not None:
+                self._keep_echo(chunk)
             if self.vad.is_speaking or self.vad.progress()[1]:
                 self.vad.forget()  # words from before SkyHover spoke are not an answer to it
             return 0.0, False
+        if self._echo_all:
+            if self._cut_at is not None:
+                sound = np.concatenate(list(self._echo))
+                self.vad.begin_with(sound[max(0, self._cut_at - (self._echo_all - self._echo_len)) :])
+                self._over = True
+            self._echo.clear()
+            self._echo_len, self._echo_all, self._cut_at = 0, 0, None
         before = self.vad.progress()
+        was = self.vad.is_speaking
         utterance, level, speaking = self.vad.feed(chunk)
+        if speaking and not was:
+            self._soon = self._clock() - self._ended < JOIN_S
         if utterance is not None:
-            self._queue.put((utterance, before[0], before[1]))
+            self._ended = self._clock() - before[2] / 1000
+            self._queue.put((utterance, before[0], before[1], self.vad.cut, self._soon, self._over))
+        if was and not speaking:
+            self._over = False
         return level, speaking
+
+    def _keep_echo(self, chunk: np.ndarray) -> None:
+        sound = chunk.reshape(-1)
+        self._echo.append(sound.copy())
+        self._echo_len += sound.size
+        self._echo_all += sound.size
+        while self._echo and self._echo_len - self._echo[0].size > ECHO_KEPT_S * self.rate and self._cut_at is None:
+            self._echo_len -= self._echo.popleft().size
+        if sound.size and float(np.sqrt(np.mean((sound.astype(np.float32) / 32768) ** 2))) > self.vad.threshold:
+            self._loud_at = self._clock()
+
+    def _look_for_others(self) -> None:
+        """Is somebody else speaking over SkyHover? On this object's own thread."""
+        now, saying = self._clock(), self.saying
+        if not (self.muted and saying and self._on_cut_in) or self._cut_at is not None or now < self._next_look or now - self._loud_at > 1.0:
+            return
+        kept, upto = list(self._echo), self._echo_all
+        sound = np.concatenate(kept)[-int(ECHO_HEARD_S * self.rate) :] if kept else np.zeros(0, np.int16)
+        if sound.size < 1.6 * self.rate:
+            return  # too little of its own voice to know it by
+        words = self._timed(sound.astype(np.int16).tobytes(), self.rate)
+        self._next_look = self._clock() + max(LOOK_EVERY_S - (self._clock() - now), self._clock() - now)
+        piece = cuts_in(" ".join(w for w, _at in words), saying)
+        if not piece or not self._cut_if(piece) or not self.muted:
+            return
+        first = begins(piece, [w for w, _at in words])
+        self._cut_at = max(0, upto - sound.size + int((words[first][1] - 0.2) * self.rate))
+        self._on_cut_in()
 
     def stop(self) -> None:
         self._queue.put(None)
@@ -663,27 +832,44 @@ class Ears:
     def _work(self) -> None:
         while True:
             try:
-                item = self._queue.get(timeout=0.03 if self._live.enabled else None)
+                item = self._queue.get(timeout=0.03 if self._live.enabled else 0.2)
             except queue.Empty:
+                if self._parts and not self.vad.is_speaking and self._clock() - self._part_at > KEPT_S:
+                    self._hand_over("", self._part_soon)
                 try:
+                    self._look_for_others()
                     self._live.step()
                 except Exception:
                     pass  # the final transcript will report a real problem
                 continue
             if item is None:
                 break
-            pcm, utterance, spoken = item
+            pcm, utterance, spoken, cut, soon, over = item
             try:
                 text = self._live.final(utterance, spoken)
                 if text is None:
                     if self._on_transcribing is not None:
                         self._on_transcribing()
                     text = self._transcribe(pcm, self.rate)
-                if self._on_transcript is not None:
-                    self._on_transcript(text)
+                if self._parts:
+                    soon = self._part_soon
+                if cut and self._joins and len(self._parts) < MOST_PARTS:
+                    self._parts += [text] if text else []
+                    self._part_at, self._part_soon = self._clock(), soon
+                    continue
+                self._hand_over(text, soon, over)
             except Exception as exc:
                 if self._on_error is not None:
                     self._on_error(f"STT error: {exc}")
+
+    def _hand_over(self, text: str, soon: bool, over: bool = False) -> None:
+        text = " ".join(filter(None, [*self._parts, text]))
+        self._parts = []
+        tell = self._on_goes_on if soon and self._on_goes_on is not None else self._on_transcript
+        if over and self._on_over is not None:
+            tell = self._on_over
+        if tell is not None:
+            tell(text)
 
 
 class ContinuousVoiceListener:
@@ -692,9 +878,10 @@ class ContinuousVoiceListener:
     def __init__(self, silence_ms: int = 700) -> None:
         self.silence_ms = silence_ms
         self._stream = None
+        self._use: object = None
         self._lock = threading.Lock()
         self._running = False
-        self._muted = False
+        self._muted, self._saying = False, ""
         self.sample_rate = SAMPLE_RATE
         self.active_device_name = ""
         self.frames_received = 0
@@ -706,10 +893,11 @@ class ContinuousVoiceListener:
     def is_running(self) -> bool:
         return self._running
 
-    def set_muted(self, muted: bool) -> None:
-        self._muted = bool(muted)
+    def set_muted(self, muted: bool, saying: str = "") -> None:
+        """`saying`: SkyHover's words, if people may cut in."""
+        self._muted, self._saying = bool(muted), saying
         if self._ears is not None:
-            self._ears.muted = self._muted
+            self._ears.saying, self._ears.muted = saying, self._muted
 
     def start(
         self,
@@ -718,14 +906,27 @@ class ContinuousVoiceListener:
         silence_ms: int | None = None,
         on_level: Callable[[float, bool], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        after: float = float("-inf"),
         **heard: Callable[..., None],
     ) -> str:
-        """Listen until stopped. `heard`: the callbacks of `Ears`."""
-        import sounddevice as sd
-
+        """Listen until stopped. `heard`: the callbacks of `Ears`, and `after` as there."""
         with self._lock:
             if self._running:
                 return self.active_device_name
+        return sound.opened(lambda sd, use: self._open(sd, use, device_name, silence_ms, on_level, on_error, after, heard))
+
+    def _open(
+        self,
+        sd,
+        use: object,
+        device_name: str,
+        silence_ms: int | None,
+        on_level: Callable[[float, bool], None] | None,
+        on_error: Callable[[str], None] | None,
+        after: float,
+        heard: dict[str, Callable[..., None]],
+    ) -> str:
+        with self._lock:
             self.frames_received = 0
             self._last_level_ts = 0.0
             if silence_ms is not None:
@@ -735,8 +936,8 @@ class ContinuousVoiceListener:
         dev_idx = info.index if info is not None else None
         sr = info.sample_rate if info is not None else SAMPLE_RATE
         label = info.label if info is not None else "Default Microphone"
-        ears = self._ears = Ears(sr, silence_ms=self.silence_ms, on_error=on_error, **heard)  # type: ignore[arg-type]
-        ears.muted = self._muted
+        ears = self._ears = Ears(sr, silence_ms=self.silence_ms, on_error=on_error, after=after, **heard)  # type: ignore[arg-type]
+        ears.saying, ears.muted = self._saying, self._muted
 
         def _make_cb(is_float: bool):
             def _cb(indata, frames, time_info, status):
@@ -762,6 +963,7 @@ class ContinuousVoiceListener:
 
         last_err: Exception | None = None
         for dtype, is_float in (("int16", False), ("float32", True)):
+            stream = None
             try:
                 stream = sd.InputStream(
                     device=dev_idx,
@@ -771,7 +973,7 @@ class ContinuousVoiceListener:
                     callback=_make_cb(is_float),
                 )
                 with self._lock:
-                    self._stream = stream
+                    self._stream, self._use = stream, use
                     self.sample_rate = sr
                     self.active_device_name = info.name if info is not None else label
                     self._running = True
@@ -797,7 +999,12 @@ class ContinuousVoiceListener:
                 last_err = exc
                 with self._lock:
                     self._running = False
-                    self._stream = None
+                    mine, self._stream = self._stream is stream, None
+                if stream is not None and mine:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         ears.stop()
         raise RuntimeError(f"Could not open mic '{label}' at {sr} Hz: {last_err}")
 
@@ -805,7 +1012,7 @@ class ContinuousVoiceListener:
         with self._lock:
             self._running = False
             self._watchdog_gen += 1
-            stream = self._stream
+            stream, use = self._stream, self._use
             self._stream = None
         if stream is not None:
             try:
@@ -813,6 +1020,7 @@ class ContinuousVoiceListener:
                 stream.close()
             except Exception:
                 pass
+            sound.done(use)
         if self._ears is not None:
             self._ears.stop()
 
@@ -835,6 +1043,7 @@ class LocalSpeaker:
         self.language = "en"  # used when a text does not show its own
         self.last_text = ""
         self.busy = False
+        self._saying: list[str] = []
         self._queue: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
         self._lock = threading.Lock()
         self._started = False
@@ -855,6 +1064,11 @@ class LocalSpeaker:
             self.last_text = text
             self._add(text, lang)
 
+    @property
+    def saying(self) -> str:
+        """The words of this moment, and what comes right after them."""
+        return " ".join(self._saying) if self.busy else ""
+
     def repeat(self) -> bool:
         if self.last_text:
             self._add(self.last_text, "")
@@ -871,7 +1085,11 @@ class LocalSpeaker:
                 threading.Thread(target=self._run, name="skyhover-tts", daemon=True).start()
             self._waiting += 1
             turn = self._turn
+            if not self.busy:
+                self._saying = []
             self.busy = True
+            if not what.startswith("\0"):
+                self._saying = [*self._saying[-5:], what]
         self._notify(True)
         self._queue.put((turn, what, lang))
 
@@ -968,13 +1186,11 @@ class LocalSpeaker:
     def _say_naturally(self, model, voice: str, speed: float, text: str, lang: str, turn: int) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        import sounddevice as sd
-
         from . import natural_voice
 
         with ThreadPoolExecutor(1, "skyhover-tts-next") as ahead:
             jobs = [ahead.submit(model.speak, part, voice, speed=speed, lang=lang) for part in natural_voice.sentences(text)]
-            with sd.OutputStream(samplerate=model.rate, channels=1, dtype="int16", latency="high") as out:
+            with sound.playing() as sd, sd.OutputStream(samplerate=model.rate, channels=1, dtype="int16", latency="high") as out:
                 block = model.rate // 20
                 for job in jobs:
                     samples = job.result() if turn == self._turn else None
@@ -1042,8 +1258,6 @@ class LocalSpeaker:
 
     @staticmethod
     def _tone(kind: str) -> None:
-        import sounddevice as sd
-
         rate = 44100
         notes = {"listen": (660, 880), "heard": (880,), "off": (880, 660)}[kind]
         parts = []
@@ -1051,5 +1265,5 @@ class LocalSpeaker:
             n = np.arange(int(rate * 0.075))
             fade = np.minimum(1.0, np.minimum(n, n[::-1]) / (rate * 0.012))
             parts.append(np.sin(2 * np.pi * pitch * n / rate) * fade * 5200)
-        with sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
+        with sound.playing() as sd, sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
             out.write(np.concatenate(parts).astype(np.int16).reshape(-1, 1))

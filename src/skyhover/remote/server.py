@@ -75,6 +75,7 @@ class _Phone:
         self.ears: Any = None  # or an open microphone: requests end by themselves
         self.heard_at = 0.0  # when somebody last spoke into it
         self.speaks_until = 0.0  # SkyHover's voice plays on this phone
+        self.saying = ""  # its words, if people may cut in
 
     def send(self, what: bytes | dict | None) -> None:
         """From any thread. A phone that cannot keep up is let go."""
@@ -228,11 +229,12 @@ class PhoneServer:
         """Whether a phone plays sound, and so can speak for SkyHover."""
         return any(p.playing is not None and p.playing.on for p in self._list())
 
-    def speak(self, samples: Any, rate: int) -> None:
-        """SkyHover's voice (float samples, one channel) on the phones that play sound."""
+    def speak(self, samples: Any, rate: int, saying: str = "") -> None:
+        """SkyHover's voice (float samples, one channel) on the phones that play sound. `saying`: its words, if people may cut in."""
         size, now = max(1, rate // 4), time.monotonic()
         for phone in self._list():
             if phone.playing is not None and phone.playing.on:
+                phone.saying = saying
                 phone.speaks_until = max(now, phone.speaks_until) + len(samples) / rate
         for start in range(0, len(samples), size):
             data = package(samples[start : start + size].reshape(-1, 1), rate, "sharp", VOICE)
@@ -491,7 +493,12 @@ class PhoneServer:
                 last[0] = text
                 phone.send({"t": "hearing", "text": text[:300]})
 
-        def _done(text: str) -> None:
+        def _cut_in() -> None:
+            phone.speaks_until = 0.0
+            phone.send({"t": "hush"})
+            self._on_command("hush", {}, name)
+
+        def _done(text: str, more: bool = False, over: bool = False) -> None:
             last[0] = ""
             words = text.strip()[:MAX_WORDS]
             if not words:
@@ -500,9 +507,11 @@ class PhoneServer:
             if closes_mic(words):
                 self._close_ears(phone, "asked")
                 return
-            self._on_command("ask", {"text": words, "monitor": self._looking_at(phone), "spoken": True, "open": True}, name)
+            self._on_command("ask", {"text": words, "monitor": self._looking_at(phone), "spoken": True, "open": True} | ({"more": True} if more else {}) | ({"over": True} if over else {}), name)
 
-        phone.ears = self._make_ears(on_transcript=_done, on_partial=_partial, on_pause=_partial)
+        phone.ears = self._make_ears(
+            on_transcript=_done, on_partial=_partial, on_pause=_partial, on_goes_on=lambda text: _done(text, True), on_cut_in=_cut_in, on_over=lambda text: _done(text, over=True)
+        )
         phone.send({"t": "ears", "on": True})
 
     def _close_ears(self, phone: _Phone, why: str = "") -> None:
@@ -513,7 +522,8 @@ class PhoneServer:
 
     @staticmethod
     def _listen(phone: _Phone, sound: bytes) -> None:
-        phone.ears.muted = time.monotonic() < phone.speaks_until + ECHO_S  # it must not answer itself
+        phone.ears.saying = phone.saying
+        phone.ears.muted = time.monotonic() < phone.speaks_until + (ECHO_S if phone.speaks_until else 0)  # it must not answer itself
         _level, speaking = phone.ears.feed(np.frombuffer(sound[: min(len(sound), 64000) // 2 * 2], np.int16))
         if speaking or phone.ears.muted:
             phone.heard_at = time.monotonic()

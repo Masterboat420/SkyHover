@@ -30,6 +30,7 @@ MAX_CONTROLS, MAX_OF_MANY = 150, 45
 # UI Automation property and pattern numbers
 _TYPE, _NAME, _AUTO_ID, _RECT, _ENABLED, _PASSWORD, _OFFSCREEN, _HELP = 30003, 30005, 30011, 30001, 30010, 30019, 30022, 30013
 _VALUE, _READONLY, _SELECTED, _TOGGLE = 30045, 30046, 30079, 30086
+_RANGE, _RANGE_MIN, _RANGE_MAX, _BAR, _TEXT = 30047, 30049, 30050, 50012, 50020
 _INVOKE_P, _VALUE_P, _EXPAND_P, _SELECT_P, _SCROLL_P, _TOGGLE_P = 10000, 10002, 10005, 10010, 10017, 10015
 
 
@@ -180,24 +181,87 @@ class Controls:
             state = "selected"
         return Control(role, name[:120], rect, value, state, bool(el.CachedIsEnabled), password, el)
 
-    # Using -----------------------------------------------------------------------------
-
-    def where(self, control: Control) -> tuple[int, int] | None:
-        """Where a click on it lands right now, or None if it is hidden, covered or gone."""
-        if control.ref is None:
-            return control.centre
+    def progress(self, hwnd: int) -> tuple[list[float], list[str]]:
+        """(how far its progress bars are, in percent, and the texts in it). Works for a covered window too."""
+        if sys.platform != "win32":
+            return [], []
         try:
-            return self._run(self._where, control, timeout=1.0)
+            return self._run(self._progress, hwnd, timeout=1.5)
+        except Exception:
+            return [], []
+
+    def _progress(self, hwnd: int) -> tuple[list[float], list[str]]:
+        uia, deadline = self._local.uia, time.perf_counter() + 0.6
+        cache = uia.CreateCacheRequest()
+        for prop in (_TYPE, _NAME, _RANGE, _RANGE_MIN, _RANGE_MAX):
+            cache.AddProperty(prop)
+        kinds = uia.CreateOrCondition(uia.CreatePropertyCondition(_TYPE, _BAR), uia.CreatePropertyCondition(_TYPE, _TEXT))
+        wanted = uia.CreateAndCondition(kinds, uia.CreatePropertyCondition(_OFFSCREEN, False))
+        found = uia.ElementFromHandle(hwnd).FindAllBuildCache(4, wanted, cache)
+        bars: list[float] = []
+        texts: list[str] = []
+        for i in range(min(found.Length, 400)):
+            if time.perf_counter() > deadline:
+                break
+            el = found.GetElement(i)
+            name = " ".join(str(el.CachedName or "").split())
+            if int(el.CachedControlType) == _BAR:
+                value, low, high = (el.GetCachedPropertyValue(p) for p in (_RANGE, _RANGE_MIN, _RANGE_MAX))
+                if isinstance(value, (int, float)) and isinstance(high, (int, float)) and high > (low or 0):
+                    bars.append(100.0 * (value - (low or 0)) / (high - (low or 0)))
+            if name:
+                texts.append(name[:200])
+        return bars, texts
+
+    def focused(self) -> Control | None:
+        """The control the keyboard is on."""
+        if sys.platform != "win32":
+            return None
+        try:
+            return self._run(lambda: self._describe(self._local.uia.GetFocusedElementBuildCache(self._local.cache)), timeout=0.5)
         except Exception:
             return None
 
-    def _where(self, control: Control) -> tuple[int, int] | None:
+    def at(self, x: int, y: int) -> tuple[Control, int] | None:
+        """The button, link or field under a point of the desktop, and its process number."""
+        if sys.platform != "win32":
+            return None
+        try:
+            return self._run(self._at, x, y, timeout=0.5)
+        except Exception:
+            return None
+
+    def _at(self, x: int, y: int) -> tuple[Control, int] | None:
+        el = self._local.uia.ElementFromPointBuildCache(wintypes.POINT(x, y), self._local.cache)
+        walker = self._local.uia.ControlViewWalker
+        for _ in range(4):  # the point may be on the text or the icon inside a button
+            if not el:
+                return None
+            if (control := self._describe(el)) is not None:
+                return control, int(el.CurrentProcessId)
+            el = walker.GetParentElementBuildCache(el, self._local.cache)
+        return None
+
+    # Using -----------------------------------------------------------------------------
+
+    def where(self, control: Control, behind: bool = False) -> tuple[int, int] | None:
+        """Where a click on it lands right now, or None if it is hidden, covered (unless `behind` is fine) or gone."""
+        if control.ref is None:
+            return control.centre
+        try:
+            return self._run(self._where, control, behind, timeout=1.0)
+        except Exception:
+            return None
+
+    def _where(self, control: Control, behind: bool = False) -> tuple[int, int] | None:
         el = control.ref
         if el.CurrentIsOffscreen:
             return None
         box = el.CurrentBoundingRectangle
         control.rect = (int(box.left), int(box.top), int(box.right), int(box.bottom))
         x, y = control.centre
+        if behind:
+            return x, y
         user32 = ctypes.WinDLL("user32")
         user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
         on_top = user32.WindowFromPoint(wintypes.POINT(x, y))
@@ -239,23 +303,24 @@ class Controls:
             return True
         return False
 
-    def fill(self, control: Control, text: str) -> bool:
+    def fill(self, control: Control, text: str, focus: bool = True) -> bool:
         """Replace a field's text at once. False if the program does not take it that way."""
         if control.ref is None:
             return False
         try:
-            return bool(self._run(self._fill, control, text, timeout=2.5))
+            return bool(self._run(self._fill, control, text, focus, timeout=2.5))
         except Exception:
             return False
 
-    def _fill(self, control: Control, text: str) -> bool:
+    def _fill(self, control: Control, text: str, focus: bool = True) -> bool:
         found = control.ref.GetCurrentPattern(_VALUE_P)
         if not found:
             return False
         value = found.QueryInterface(self._local.mod.IUIAutomationValuePattern)
         if value.CurrentIsReadOnly:
             return False
-        control.ref.SetFocus()
+        if focus:
+            control.ref.SetFocus()
         value.SetValue(text)
         if control.password:
             return True  # its content cannot, and should not, be read back

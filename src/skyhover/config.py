@@ -112,6 +112,7 @@ class SkyHoverSettings:
     tier_heavy_provider: str = "antigravity:gemini-4-neon-low"
     tier_bg_provider: str = "antigravity:gemini-4-hydrogen-low"
     work_ahead: bool = True  # prepare requests while the user is still speaking
+    cut_in: bool = True  # people can interrupt SkyHover while it speaks
     hard_model: str = "claude-code:opus"  # takes over demanding jobs; "" = always the main model
     step_pace: dict[str, float] = field(default_factory=dict)  # seconds per plan step, by model, for estimates
     max_helpers: int = 3  # helpers the main model may run at once
@@ -128,6 +129,8 @@ class SkyHoverSettings:
     hide_from_recordings: bool = False  # Windows then treats SkyHover as protected, which stops NVIDIA recording
     island_pos: list[int] = field(default_factory=list)  # [centre x, top y]; empty = top centre
     display_mode: str = "active"  # "active" | "1" | "2" | ...
+    stay_on_monitor: bool = False  # never look at or use any other monitor than the one in display_mode
+    own_hands: bool = True  # its own pointer, and it leaves the user's mouse and window alone while they work elsewhere
     adaptive_wait: bool = True  # stop wait early once screen settles
     show_toast: bool = True  # sleek non-intrusive pill toast on active monitor
     speak_answers: bool = True  # read answers and questions aloud; finished actions stay silent

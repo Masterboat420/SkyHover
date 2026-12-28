@@ -26,7 +26,7 @@
 5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
 6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
 
-Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. The microphone that stays open needs **version 0.4.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
+Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. The microphone that stays open needs **version 0.4.0** or later. Its own mouse and keyboard, staying on one monitor, correcting a running job, cutting in and "tell me when" need **version 0.5.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
 
 The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
 
@@ -125,7 +125,12 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **UIA Fast Path + Vision Fallback:** Reads native Windows UI Automation controls (~120–175 ms) to act without sending screenshot tokens whenever possible, falling back to vision automatically for canvas apps.
 - **Screen Cache (optional, off by default):** Keeps the text of the active window in RAM using the OCR built into Windows (CPU only, no VRAM), so the model can often skip the screenshot. It asks for one when text is not enough. Turn it on in **Settings > Memory and privacy**.
 - **Phone Control:** Your PC's screen, sound and SkyHover on your phone, over your own Tailscale network. Tap, scroll, zoom and type, by hand or by asking.
-- **Taking Over Is Safe:** Use the mouse or keyboard, at the PC or from a phone, and the job pauses. Choose **Carry on** and it looks at the screen again before it goes on.
+- **Its Own Mouse and Keyboard:** Keep working in another window while it does a job. A blue pointer shows where it is working. Some programs only accept the real mouse, so it borrows yours for a moment and puts it back. You can switch this off in **Settings > Behaviour**.
+- **Stays on One Monitor (off by default):** Choose a monitor, and it looks at and works on that one only.
+- **Taking Over Is Safe:** Click or type in the window it is working in, or take control from your phone, and the job pauses. Choose **Carry on** and it looks at the screen again before it goes on.
+- **Correct It Halfway:** Say "no wait, make that four" while a job runs, and it changes that job instead of starting a new one. If it isn't sure which you mean, it asks.
+- **Cut In:** While the microphone is open, talk over SkyHover and it stops to listen. Works best with headphones or on your phone.
+- **Tell Me When:** "Tell me when the export is done." Your PC checks that window, or your downloads, every few seconds without using AI, and SkyHover tells you.
 - **Asks on the Screen:** If a request could mean several things, it rings and numbers them on your screen and asks. Say a number, click one, or tap it on your phone. Before a risky step it rings the exact spot. Your clicks and typing still go to your program, and a clear request is done straight away.
 - **Job List:** Ask for something while it is busy, and it waits its turn. "Do this first", "cancel the second one" and "what's next?" work. After a problem it asks before going on.
 - **Jobs at a Set Time:** "Every Friday at 4, make the weekly report." It repeats back what it understood before saving. Look-ups run in the background; anything that needs the mouse waits until you have stepped away, or asks.
@@ -139,6 +144,7 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **Learns by Watching:** Say "watch me send the report", do it once, and it can repeat it without a model. If the screen has changed, a model finishes the job the same way. It notes names of buttons and what you type, never passwords, private windows or pictures.
 - **Connectors (MCP):** Add connectors once and use them with any model. They work without the mouse, so you can go on working meanwhile, and SkyHover asks before anything is changed. It can import the ones you have in Claude, Codex, Gemini, Antigravity or Cursor.
 - **Works With Screen Readers:** Speaks through NVDA or JAWS while one is running, on braille displays too. Ask "Where am I?", "What can I do here?" or "What changed?" for an instant answer.
+- **Finds a New Microphone:** Connect your earbuds after SkyHover has started, and it uses them the next time it listens.
 - **On-Device Voice Input (Parakeet Ultra):** Hands-free auto-VAD continuous mic (`Auto-Send`) or manual push-to-stop, transcribed 100% locally via ONNX Runtime. Automatically downloads on first launch (~670 MB, SHA-256 verified). In our tests it made about 30% fewer mistakes than Parakeet V3 with noise or other people talking.
 - **Knows When You've Finished:** It weighs your words and how you say them ([Smart Turn](https://github.com/pipecat-ai/smart-turn), on your PC), so it waits while you think and answers sooner when you're done.
 - **One Request After Another:** Tap the microphone on your phone once, or say "SkyHover" at the PC, and keep talking. Each request is sent when you finish it, and waits its turn if a job is running. Say "that's all" to close the microphone. It also closes by itself, after a quiet minute on the phone and 20 seconds at the PC. Risky steps always ask first here.
@@ -150,8 +156,9 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **Uses Buttons and Fields by Name:** Reads the controls of any program that exposes them to Windows, including menus and dialogs, and presses or fills them by name instead of position. Risky names such as "Delete" or "Send" ask first, and saved workflows keep working after a window moves. For small text and icons, the model can zoom in.
 - **Shows Progress on Long Jobs:** Time so far, the step it is on, and an estimate of the time left based on how long finished steps took. If the model goes silent, it says so, so you can tell thinking from stalling.
 - **Asks Out Loud, Hears Your Answer:** Questions are read by a warm voice that runs on your PC (English and French), and the microphone opens for a spoken yes, no or longer answer.
-- **Understands Names:** What you say is never rewritten. The model gets hints from your open windows, installed apps and names you add, and asks when a word makes no sense.
+- **Understands Names:** What you say is never rewritten. The model gets hints from your open windows, installed apps and names you add, and asks when a word makes no sense or was hard to hear and matters.
 - **Voice Guidance:** For using the PC without seeing the screen. Everything is spoken, results are described in words, and risky steps are always confirmed. Turn it on in **Settings > Voice**, with F2 on the first screen, or by saying "turn on voice guidance". No blind person has tested it yet, so feedback is very welcome.
+- **Some Steps Always Ask:** Paying, signing in, signing, and restarting, shutting down, signing out of or putting Windows to sleep need your yes, even with **Ask before risky steps** off. It recognises them by their names, so it can miss one. Keep watching what it does.
 - **Safe by Default:** Supports `Dry-Run`, `Guide`, `Drive`, and `Background` modes, **Safety** (interactive confirmation card) vs **YOLO**, user-input takeover protection, and instant **`Esc × 2`** emergency stop.
 - **Reusable Workflows & Optional Persistent Memory:** Save any run as a 0-token parameterized workflow (`/save <name>`) and toggle persistent memory (`Mem: ON/OFF`) on demand.
 
@@ -266,6 +273,8 @@ The screen cache is never written to disk. Its text is sent to the model you pic
 
 **The phone's open microphone** works the same way until you tap it off, lock the phone, leave the page, or nobody has spoken for a minute. The sound goes to your PC only.
 
+**Tell me when** reads the window you had in front every few seconds, on your PC only, until it is done, SkyHover is closed or 12 hours have passed. This checking uses no AI.
+
 **Undo** keeps copies of documents you had open during a job in `.skyhover\undo`, for up to 7 days. **Connectors** run on your PC with your rights, and their keys are stored as plain text in `connectors.json`. Both can be switched off in Settings.
 
 `skyhover.log` leaves out your requests, the agent's replies and the text it types, and keeps only their length. It does record the steps taken, including the names of apps, buttons and web addresses, so look through it before showing it to anyone. Text typed into a detected password field is saved in workflows as `{{password}}`; pass it on replay: `run workflow login password=...`. Other typed text is kept in saved workflows, because replay needs it.
@@ -278,4 +287,4 @@ Please report security problems privately. See [SECURITY.md](SECURITY.md).
 
 SkyHover is released under the [MIT License](LICENSE). The software and speech models it uses have their own licences, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-Built on top of [Freefall](https://github.com/walidboulanouar/freefall) (MIT License) for command parsing, safety gating, and Windows input injection, inspired by [Hover](https://github.com/markkashef/hover).
+Built on top of [Freefall](https://github.com/walidboulanouar/freefall) (MIT License) for command parsing, safety gating, and Windows input injection, inspired by Hover, by Mark Kashef.

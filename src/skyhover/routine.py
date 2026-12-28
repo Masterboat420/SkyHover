@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from . import joblist, schedules, startup, usage, wake, watch
+from . import correct, joblist, schedules, startup, tellme, usage, wake, watch
 from .config import DATA_DIR, short_model
 from .glance import glance, on_grid
 from .joblist import JobList, Waiting
@@ -21,7 +21,7 @@ from .schedules import Plan, Schedules
 from .theme import MEDIUM, SOFT, Switch, font
 from .voice import ContinuousVoiceListener
 from .watch import Notes, Remark, Watch, idle_seconds
-from .wording import say, yes_or_no
+from .wording import closes_mic, say, yes_or_no
 
 if TYPE_CHECKING:
     from .ui import SkyHoverUI
@@ -38,6 +38,9 @@ class Routine(QObject):
     _sig_problem = Signal(str)
     _sig_usage = Signal()
     _sig_heard = Signal(str)
+    _sig_over = Signal(str)
+    _sig_seen = Signal(object, object, int, str, object)  # wish, how it was asked, window, program, first look
+    _sig_tell = Signal(object, str)
     _sig_wake_error = Signal(str)
     _sig_sample = Signal(object, str)
 
@@ -63,6 +66,9 @@ class Routine(QObject):
             on_look=self._sig_looked.emit, on_problem=self._sig_problem.emit,
         )  # fmt: skip
         self.waker = ContinuousVoiceListener(silence_ms=700)
+        self.eyes: Any = None  # reads a window for "tell me when"; made when first needed
+        self.teller = tellme.Teller(self._sig_tell.emit, eyes=self)
+        self._tell_end = False  # they want to hear when the running job is done
         self._waking = False  # the microphone for the name is being opened
         self._samples: list[str] = []
         self._teaching = False
@@ -71,7 +77,10 @@ class Routine(QObject):
         self._sig_looked.connect(self._on_looked)
         self._sig_problem.connect(lambda text: ui.engine._log("warn", f"Watch: {text}"))
         self._sig_usage.connect(self.show_usage)
+        self._sig_seen.connect(self._on_seen)
+        self._sig_tell.connect(self._on_tell)
         self._sig_heard.connect(self._on_heard)
+        self._sig_over.connect(lambda text: self.ui._answers_yes(wake.called(text, self.ui.settings.wake_heard) or "") or self._on_heard(text))
         self._sig_wake_error.connect(self._on_wake_error)
         self._sig_sample.connect(self._on_sample)
         self.list.on_change = self._list_changed
@@ -106,6 +115,7 @@ class Routine(QObject):
             timer.stop()
         self.list.on_change = self.plans.on_change = self.ui.engine.usage.on_change = lambda: None
         self.watch.stop()
+        self.teller.close()
         self.waker.stop()
 
     @property
@@ -137,6 +147,7 @@ class Routine(QObject):
         w.wake_switch.setChecked(s.wake_word)
         self.show_list()
         self.show_plans()
+        self.show_waits()
         self.show_usage()
 
     def _connect(self) -> None:
@@ -192,6 +203,13 @@ class Routine(QObject):
             (self.set_power if mode[0] == "power" else self.set_watch)(mode[1])
             self._say(self._mode_text(*mode), aloud=by_voice)
             return True
+        if self.teller.items and tellme.cancels(text):
+            self.teller.clear()
+            self.show_waits()
+            self._say("OK, I stopped waiting for that.", aloud=by_voice)
+            return True
+        if (wait := tellme.parse(text)) is not None and self._wait_for(wait, {**how, "text": text}):
+            return True
         if ui.engine.paused:
             return False  # they have control, so what they say now is for this job
         if busy and text.lower().strip(" .,!?") in ui.stop_words:
@@ -208,9 +226,62 @@ class Routine(QObject):
             self._offer_plan(plan)
             return True
         if busy:
+            if correct.holds(text) and ui.engine.take_over():
+                return True  # "wait": what comes next says how to go on
+            about = correct.changes(text)
+            if about and self.change(text, **how):
+                return True
+            if about is None and how["spoken"] and self._ask_which(text, how):
+                return True
             self.add(text, **how)
             return True
         return False
+
+    def change(self, text: str, *, goes_on: bool = False, remote: bool = False, spoken: bool = False, careful: bool = False, **_how: Any) -> bool:
+        """These words are about the job that is running. False if it can't take them any more."""
+        ui = self.ui
+        if ui.island.choosing:
+            return ui._take_answer(text)  # it was asking what is meant
+        if not ui.engine.tell(text, goes_on=goes_on, spoken=spoken, careful=careful or remote):
+            return False
+        if ui._pending_approval is not None:
+            ui.island.decide(False)  # not the step it was asking about
+        self._say(f"Got it: {text if len(text) <= 60 else text[:59].rstrip() + '…'}")
+        return True
+
+    def _ask_which(self, text: str, how: dict[str, Any]) -> bool:
+        """It is not clear whether this is about the running job, so ask. Without an answer it waits its turn."""
+        ui = self.ui
+        if ui.island.confirming:
+            return False
+
+        def _answer(yes: bool) -> None:
+            if not yes:
+                self.add(text, **how)
+            elif not self.change(text, **how):  # the job has ended in the meantime
+                ui.begin_job(text, remote=how["remote"], display=how["display"], spoken=how["spoken"], also=how["also"], careful=how["careful"]) if self._free else self.add(text, first=True, **how)
+
+        ui._ask("Is this about what I'm doing now?", f"\u201c{text}\u201d", "I'm still working on the job before", "Yes, this job", "No, do it after", _answer)
+        return True
+
+    def join(self, text: str, *, remote: bool = False, careful: bool = False, first: Callable[[], None] = lambda: None) -> bool:
+        """The user went on speaking right after a request. True if this was the rest of it. `first` runs before it is told."""
+        ui, busy = self.ui, self.ui.engine.is_running
+        put = ui.last_put
+        if (
+            len(text.split()) < 2 or not busy or ui.engine.paused or ui.island.confirming or put is None
+            or closes_mic(text) or correct.holds(text) or correct.changes(text) or not correct.goes_on(text)
+            or joblist.wish(text) is not None or schedules.parse(text, self.plans.now()) is not None
+        ):  # fmt: skip
+            return False
+        first()
+        if put != "job":
+            whole = self.list.extend(int(put), text)
+            if whole is None:
+                return False
+            self._say(f"In the list: {whole.text if len(whole.text) <= 60 else whole.text[:59].rstrip() + '…'}")
+            return True
+        return self.change(text, goes_on=True, remote=remote, spoken=True, careful=careful)
 
     def _say(self, text: str, *, aloud: bool = False, ok: bool = True) -> None:
         """A short word back, wherever the user is looking."""
@@ -223,12 +294,117 @@ class Routine(QObject):
         if ui.settings.eyes_free or (aloud and ui.settings.speak_answers):
             ui.speaker.speak(text)
 
+    # Tell me when ---------------------------------------------------------------------------------------
+
+    def init_thread(self) -> None:
+        self._eyes().init_thread()
+
+    def _eyes(self) -> Any:
+        if self.eyes is None:
+            self.eyes = tellme.Windows(lambda: self.ui.settings.cache_blocked_apps)
+        return self.eyes
+
+    def look(self, hwnd: int, *, read: bool = True) -> tellme.Look:
+        """For the teller, on its thread."""
+        if self.locked():
+            return tellme.Look(seen=False)
+        return self._eyes().look(hwnd, read=read)
+
+    def _wait_for(self, wish: tellme.Wish, how: dict[str, Any]) -> bool:
+        if wish.kind == "you":
+            self._tell_end = self.ui.engine.is_running
+            self._say("OK, I'll tell you." if self._tell_end else "I'm not working on anything right now.", aloud=how["by_voice"])
+            return True
+        if wish.kind == "download":
+            self._keep_waiting(wish, how, 0, "", None)
+            return True
+        ui = self.ui
+
+        def _work() -> None:
+            hwnd, app, look = 0, "", None
+            try:
+                eyes = self._eyes()
+                eyes.init_thread()
+                if wish.kind == "closes":
+                    hwnd, app = eyes.find(wish.words, ui.engine.exclude_hwnds)
+                else:
+                    from .teach import program_name
+                    from .uia import process_of
+
+                    hwnd, app, _title = ui.engine.window_meant(how["display"])
+                    app = program_name(app, process_of(hwnd)) if hwnd else app
+                look = eyes.look(hwnd, read=wish.kind != "closes") if hwnd else None
+            except Exception as exc:
+                ui.engine._log("warn", f"Tell me when: {exc}")
+            self._sig_seen.emit(wish, how, hwnd, app, look)
+
+        threading.Thread(target=_work, name="skyhover-tell-me-look", daemon=True).start()
+        return True
+
+    def _on_seen(self, wish: tellme.Wish, how: dict[str, Any], hwnd: int, app: str, look: tellme.Look | None) -> None:
+        """The first look at what they mean."""
+        there = look is not None and look.there
+        if (wish.kind == "closes" and not there) or (not wish.sure and not (there and look.busy)):
+            self._as_request(how)  # not something on this PC after all, so a question like any other
+        elif not there or not look.seen:
+            self._say(f"I can't read {app or 'that window'}, so I can't wait for it.", aloud=how["by_voice"], ok=False)
+        elif wish.kind == "text" and look.has(wish.words):
+            self._say(f"It already shows \u201c{wish.words}\u201d.", aloud=how["by_voice"])
+        elif wish.kind == "done" and not look.busy:
+            change = tellme.Wish("change", "something changes there")
+            self.ui._ask(
+                f"I can't see any progress in {app or 'that window'}", "Shall I tell you when something changes in that window?", "I look on this PC, without AI", "Yes", "No",
+                lambda yes: self._keep_waiting(change, how, hwnd, app, look) if yes else self.ui.island.clear_result(),
+            )  # fmt: skip
+        else:
+            self._keep_waiting(wish, how, hwnd, app, look)
+
+    def _as_request(self, how: dict[str, Any]) -> None:
+        more = {k: how[k] for k in ("remote", "display", "spoken", "also", "careful")}
+        if self.ui.engine.is_running:
+            self.add(how["text"], by_voice=how["by_voice"], **more)
+        else:
+            self.ui.begin_job(how["text"], **more)
+
+    def _keep_waiting(self, wish: tellme.Wish, how: dict[str, Any], hwnd: int, app: str, look: tellme.Look | None) -> None:
+        item = self.teller.add(wish, hwnd=hwnd, place=app, remote=how["remote"], first=look)
+        if item is None:
+            self._say(f"I'm already waiting for {tellme.MOST} things. Say \u201cstop waiting for that\u201d first.", aloud=how["by_voice"], ok=False)
+            return
+        self.show_waits()
+        keep = " Keep that window in view, so that I can see it." if look is not None and look.picture else ""
+        self._say(f"OK. I'll tell you when {wish.what}.{keep}", aloud=how["by_voice"])
+
+    def _on_tell(self, item: tellme.Item, text: str) -> None:
+        ui = self.ui
+        self.show_waits()
+        ui.engine._log("info", f"Tell me when: {text}", private="Tell me when: told")
+        if not ui.island.isVisible():
+            ui.island.show()
+        self._say(text)
+        if ui.tray is not None:
+            ui.tray.showMessage("SkyHover", text)
+        if item.remote and ui.phone.server.listening:
+            ui.phone.say(text)
+        elif ui.settings.speak_answers and not ui.settings.eyes_free:  # with guidance it was read already
+            ui.speaker.speak(text)
+
+    def show_waits(self) -> None:
+        w, items = self.ui.window, self.teller.items
+        self._empty(w.waits_box)
+        for item in items:
+            remove = self._small("Remove", f"Stop waiting: {item.about()}", lambda i=item.id: (self.teller.remove(i), self.show_waits()) and None)
+            w.waits_box.addWidget(self._line(item.about(), "Asked for on your phone" if item.remote else "", remove))
+        w.waits_card.setVisible(bool(items))
+        w.waits_note.setVisible(not items)
+
     # The job list ----------------------------------------------------------------------------------------
 
     def add(self, text: str, *, first: bool = False, by_voice: bool = False, remote: bool = False, display: int = 0, spoken: bool = False, also: Sequence[str] = (), careful: bool = False) -> None:
         if self.list.add(text, first=first, remote=remote, display=display, spoken=spoken, also=also, careful=careful) is None:
             self._say(f"The list is full. It holds {joblist.MOST} jobs.", aloud=by_voice, ok=False)
             return
+        self.ui.last_put = next(w.id for w in (self.list.items if first else reversed(self.list.items)))
         short = text if len(text) <= 60 else text[:59].rstrip() + "…"
         self._say(f"{'Next' if first else 'Added to the list'}: {short}", aloud=by_voice)
         if self._free and not self.held:
@@ -262,6 +438,11 @@ class Routine(QObject):
     def over(self, data: dict, *, stopped: bool) -> None:
         """A job has ended. The next one starts by itself only if this one went well."""
         self.show_list()
+        if self._tell_end:
+            self._tell_end = False
+            if not stopped and not data.get("text"):  # with something to say, it is read anyway
+                lang = self.ui.engine.speaker_language
+                (self.ui.phone.say if self.ui._remote and self.ui.phone.server.listening else self.ui.speaker.speak)(say("done", lang))
         if self._offers:
             QTimer.singleShot(1000, self._next_offer)
         if not self.list.items:
@@ -659,7 +840,8 @@ class Routine(QObject):
                 try:
                     self.waker.start(
                         device_name=ui.settings.mic_device, silence_ms=700,
-                        on_transcript=self._sig_heard.emit, on_error=self._sig_wake_error.emit,
+                        on_transcript=self._sig_heard.emit, on_error=self._sig_wake_error.emit, on_cut_in=ui.speaker.stop, on_over=self._sig_over.emit,
+                        cut_if=lambda text: wake.called(text, ui.settings.wake_heard) is not None,
                     )  # fmt: skip
                 except Exception as exc:
                     self._sig_wake_error.emit(str(exc))
@@ -691,7 +873,7 @@ class Routine(QObject):
             ui.engine.stop("Stopped by voice")
         else:  # from here on they can go on talking, without the name each time
             self.waker.stop()
-            ui.keep_listening()
+            ui.keep_listening(after=time.monotonic() - 0.7 if len(words) >= 2 else None)
             if len(words) >= 2:
                 ui.submit(rest, by_voice=True, careful=True)
 

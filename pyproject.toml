@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skyhover"
-version = "0.4.0"
+version = "0.5.0"
 description = "Model-agnostic Windows desktop voice-and-screen agent with Claude Code CLI, Antigravity CLI, ChatGPT/Codex CLI, direct APIs, and local model support."
 readme = "README.md"
 license = "MIT"
@@ -28,7 +28,7 @@ dependencies = [
     "websockets>=14",
     "segno>=1.6",
     "mcp>=1.20",
-    "freefall[voice,local-stt] @ git+https://github.com/walidboulanouar/freefall.git@v0.3.0",
+    "freefall[voice,local-stt] @ git+https://github.com/walidboulanouar/freefall.git@v0.3.2",
 ]
 
 [project.optional-dependencies]

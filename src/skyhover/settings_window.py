@@ -352,6 +352,12 @@ class SettingsWindow(QWidget):
             "Rings what it means and asks, for example when two things have the same name. Clicks still reach your program.",
             self.screen_combo,
         )
+        self.hands_switch = Switch(name="Its own mouse and keyboard")
+        g.row(
+            "Its own mouse and keyboard",
+            "Keep working in another window while it does a job. When a program needs the real mouse, it borrows yours for a moment.",
+            self.hands_switch,
+        )
         self.start_switch = Switch(name="Start with Windows")
         self.start_row = g.row("Start with Windows", "Opens quietly after you sign in, with the microphone off.", self.start_switch)
         col.addWidget(g)
@@ -366,6 +372,12 @@ class SettingsWindow(QWidget):
         g.row("Check the result", "Looks at the screen once more before it says done. That takes a few seconds.", self.check_combo)
         self.display_combo = Combo("Monitor", 290)
         g.row("Monitor", "", self.display_combo)
+        self.stay_switch = Switch(name="Stay on this monitor")
+        self.stay_row = g.row(
+            "Stay on this monitor",
+            "It looks at and works on this monitor only. It asks before it moves a window over from another one.",
+            self.stay_switch,
+        )
         self.capture_switch = Switch(name="Hide SkyHover from recordings")
         g.row(
             "Hide SkyHover from recordings",
@@ -414,6 +426,11 @@ class SettingsWindow(QWidget):
         row.addWidget(self.go_list_btn)
         row.addStretch()
         col.addLayout(row)
+        col.addWidget(self._heading("I'll tell you when"))
+        self.waits_card, self.waits_box = self._rows_card()
+        col.addWidget(self.waits_card)
+        self.waits_note = note("Say \u201ctell me when the export is done\u201d with that window in front. Your PC checks every few seconds, without AI, until SkyHover is closed.")
+        col.addWidget(self.waits_note)
         col.addWidget(self._heading("At a set time"))
         self.plans_card, self.plans_box = self._rows_card()
         col.addWidget(self.plans_card)
@@ -508,6 +525,13 @@ class SettingsWindow(QWidget):
             "Thinks ahead at each short pause, but only acts once you finish. Opening an app or scrolling may happen "
             "sooner. Faster, and uses more of your plan.",
             self.ahead_switch,
+        )
+        self.cut_switch = Switch(name="Let me cut in")
+        g.row(
+            "Let me cut in",
+            "While the microphone is open, talk over SkyHover and it stops to listen. Works best with headphones or on your phone, "
+            "because loud speakers can drown you out.",
+            self.cut_switch,
         )
         self.wake_switch = Switch(name="Wake it by name")
         self.wake_teach_btn = button("Teach it my voice")

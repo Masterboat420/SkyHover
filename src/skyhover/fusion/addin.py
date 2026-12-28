@@ -5,8 +5,13 @@ the network. Remove it with "Disconnect" in SkyHover's settings.
 """
 
 import builtins
+import collections
+import functools
+import itertools
 import json
+import math
 import os
+import random
 import threading
 import time
 import traceback
@@ -75,6 +80,12 @@ def run_script(code):
         "__name__": "skyhover_script",
         "print": lambda *a, **k: lines.append(" ".join(str(x) for x in a)),
         "adsk": adsk,
+        "math": math,
+        # not promised, but models use them without the import, and a failed script costs the user time
+        "random": random,
+        "itertools": itertools,
+        "functools": functools,
+        "collections": collections,
         "app": _app,
         "ui": _app.userInterface,
         "design": design,

@@ -269,7 +269,7 @@ class PhoneLink(QObject):
         elif kind == "answer":
             if self._question is not None and data["id"] == self._question["id"]:
                 if ui.island.choosing:
-                    ui.island.choose(data["pick"] if 0 <= data.get("pick", -1) < ui.island.choosing else -1)
+                    ui.island.choose(data["pick"] if 0 <= data.get("pick", -1) < ui.island.offered else -1)
                 else:
                     ui.island.decide(data["yes"])
         elif kind == "unlist":
@@ -290,7 +290,7 @@ class PhoneLink(QObject):
             if engine.paused:
                 self._add("you", text)
                 engine.give_back(text)
-            elif ui.island.confirming and self._question is not None and data.get("spoken") is True:
+            elif ui.island.confirming and self._question is not None and (data.get("spoken") is True or ui.island.choosing):
                 self._add("you", text)
                 if data.get("over") is not True or not ui._answers_yes(text, tell=self.note):
                     ui._take_answer(text, tell=self.note)

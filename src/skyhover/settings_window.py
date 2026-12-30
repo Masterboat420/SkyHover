@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import languages
 from .config import API_KEY_ENV_VARS, FREEFALL_EXE, FREEFALL_WINDOWS_EXE
 from .theme import ACCENT, GOOD, INK, MEDIUM, SEMI, SOFT, Switch, font, icon, pixmap
 
@@ -318,6 +319,10 @@ class SettingsWindow(QWidget):
         self.accounts_btn = button("Set up")
         self.cli_group.row("Accounts", "Sign in, or switch between Google, Claude Code and an API key.", self.accounts_btn)
         col.addWidget(self.cli_group)
+        g = Group()
+        self.tour_btn = button("Show me")
+        g.row("Tour of SkyHover", "What it can do, in six short pages.", self.tour_btn)
+        col.addWidget(g)
         col.addStretch()
 
     def _behaviour(self) -> None:
@@ -543,6 +548,17 @@ class SettingsWindow(QWidget):
         )
         self.refresh_mic_btn = button("Refresh list")
         self.test_mic_btn = button("Test")
+        self.language_combos = [Combo(name, 200) for name in ("The language you speak most", "Second language", "Third language")]
+        for n, combo in enumerate(self.language_combos):
+            combo.addItem("None" if n else "Any language", "")
+            for code, (name, _letters) in languages.KNOWN.items():
+                combo.addItem(name, code)
+        g.row(
+            "I speak",
+            "So that what you say doesn't come out as Russian or Greek, for example. SkyHover can hear 25 languages.",
+            self.language_combos[0],
+        )
+        self.more_languages_row = g.row("I also speak", "Only what you really use with SkyHover.", *self.language_combos[1:])
         self.names_edit = QLineEdit()
         self.names_edit.setFont(font(14))
         self.names_edit.setFixedWidth(330)

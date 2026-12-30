@@ -79,7 +79,7 @@ def test_the_user_can_choose_when_to_be_asked(job):
     assert job.asked == []
     job.engine.connectors.all["notebook"].ask = "always"
     job.ask("find Dana please", _Model('use notebook.find_note {"word": "x"}\n', "done\n"))
-    assert len(job.asked) == 1
+    assert len(job.asked) == 1, "\n".join(map(str, job.logs))
 
 
 def test_mistakes_come_back_to_the_model(job):

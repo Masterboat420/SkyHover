@@ -23,10 +23,10 @@
 2. Windows may say **"Windows protected your PC"**, because the app isn't code-signed. If you downloaded it from this page, choose **More info**, then **Run anyway**.
 3. Choose what powers it: a Google account, Claude Code if you already use it, an API key, or a model on your own PC. [See how fast they are](#model-benchmarks).
 4. Choose **Practice first** to watch it plan without clicking anything, or let it use your PC.
-5. Press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
+5. Take the short tour, or skip it. Then press **Ctrl + Alt + Space** to type a request, or **Ctrl + Shift + Space** to speak. Press **Esc twice** to stop it.
 6. Want it on your phone too? See [Use It From Your Phone](#use-it-from-your-phone).
 
-Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. The microphone that stays open needs **version 0.4.0** or later. Its own mouse and keyboard, staying on one monitor, correcting a running job, cutting in and "tell me when" need **version 0.5.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
+Phone control, undo, learning by watching, connectors and screen reader support need **version 0.2.0** or later. Asking on the screen, the job list, set times, Watch, power mode, the usage page and the wake word need **version 0.3.0** or later. The microphone that stays open needs **version 0.4.0** or later. Its own mouse and keyboard, staying on one monitor, correcting a running job, cutting in and "tell me when" need **version 0.5.0** or later. The tour, choosing the languages you speak, answers to choose from and moving windows to another monitor need **version 0.6.0** or later. [See which version is out](https://github.com/Masterboat420/SkyHover/releases).
 
 The speech files (about 1 GB) download by themselves the first time. You can type until they're ready. Can't see the screen? Press **F2** on the welcome screen for voice guidance.
 
@@ -39,7 +39,7 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 
 | Ask by typing or talking | It asks before risky steps |
 |---|---|
-| <img src="docs/images/ask.png" alt="A rounded glass bar with the request 'Export this invoice and email it to Dana', a microphone button and a blue 'Do this now' row." /> | <img src="docs/images/permission.png" alt="A card titled 'Allow this step?' for pressing Ctrl+Enter, which sends the email, with the buttons 'Don't allow' and 'Allow once'." /> |
+| <img src="docs/images/typing.png" alt="A rounded glass bar with the request 'Export this invoice and email it to Dana', a microphone button and a blue 'Do this now' row." /> | <img src="docs/images/permission.png" alt="A card titled 'Allow this step?' for pressing Ctrl+Enter, which sends the email, with the buttons 'Don't allow' and 'Allow once'." /> |
 
 **While it works,** the island shows the step it is on, the time left and what each helper is doing:
 
@@ -48,6 +48,14 @@ The speech files (about 1 GB) download by themselves the first time. You can typ
 **It asks when it isn't sure.** Rings show what it means, right on your screen. Say a number or click one:
 
 <img src="docs/images/ask.png" width="840" alt="A map with three places ringed and numbered in blue, and a card that asks 'Which Mill should I rename?' with the choices Mill Pond, Mill Street, Miller Farm and None of these." />
+
+**Misheard a word that matters?** It says what it heard and offers what you may have meant. Say one, click one, or answer in your own words:
+
+<img src="docs/images/question.png" width="560" alt="A card that asks: I heard 'rename it to male bond'. What should the file be called? The answers are Mill Pond and Mail Bond, with a field to type something else." />
+
+**A short tour** shows what you can say the first time you open it:
+
+<img src="docs/images/tour.png" width="560" alt="The first page of the tour, 'Ask in your own words', with the keys to type or say a request and three examples with a 'Try it' button." />
 
 **It can point out a mistake before you ask** (off until you switch it on):
 
@@ -125,13 +133,14 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **UIA Fast Path + Vision Fallback:** Reads native Windows UI Automation controls (~120–175 ms) to act without sending screenshot tokens whenever possible, falling back to vision automatically for canvas apps.
 - **Screen Cache (optional, off by default):** Keeps the text of the active window in RAM using the OCR built into Windows (CPU only, no VRAM), so the model can often skip the screenshot. It asks for one when text is not enough. Turn it on in **Settings > Memory and privacy**.
 - **Phone Control:** Your PC's screen, sound and SkyHover on your phone, over your own Tailscale network. Tap, scroll, zoom and type, by hand or by asking.
-- **Its Own Mouse and Keyboard:** Keep working in another window while it does a job. A blue pointer shows where it is working. Some programs only accept the real mouse, so it borrows yours for a moment and puts it back. You can switch this off in **Settings > Behaviour**.
+- **Its Own Mouse and Keyboard:** Keep working in another window while it does a job. A blue pointer shows where it is working. In the same window as you, it also leaves your mouse alone where the program allows it. Some programs only accept the real mouse, so it borrows yours for a moment and puts it back. You can switch this off in **Settings > Behaviour**.
 - **Stays on One Monitor (off by default):** Choose a monitor, and it looks at and works on that one only.
+- **Moves Windows Between Monitors:** "Put this on the other monitor." It knows which windows are open and where, so "pause the video" also works while another program is in front.
 - **Taking Over Is Safe:** Click or type in the window it is working in, or take control from your phone, and the job pauses. Choose **Carry on** and it looks at the screen again before it goes on.
 - **Correct It Halfway:** Say "no wait, make that four" while a job runs, and it changes that job instead of starting a new one. If it isn't sure which you mean, it asks.
 - **Cut In:** While the microphone is open, talk over SkyHover and it stops to listen. Works best with headphones or on your phone.
 - **Tell Me When:** "Tell me when the export is done." Your PC checks that window, or your downloads, every few seconds without using AI, and SkyHover tells you.
-- **Asks on the Screen:** If a request could mean several things, it rings and numbers them on your screen and asks. Say a number, click one, or tap it on your phone. Before a risky step it rings the exact spot. Your clicks and typing still go to your program, and a clear request is done straight away.
+- **Asks on the Screen:** If a request could mean several things, it rings and numbers them on your screen and asks. Say a number, click one, or tap it on your phone. Before a risky step it rings the exact spot. Your clicks and typing still go to your program, and a clear request is done straight away. When it misheard a word and a wrong guess would close, rename, send or delete something, it offers what you may have meant. Say one, click one, or answer in your own words.
 - **Job List:** Ask for something while it is busy, and it waits its turn. "Do this first", "cancel the second one" and "what's next?" work. After a problem it asks before going on.
 - **Jobs at a Set Time:** "Every Friday at 4, make the weekly report." It repeats back what it understood before saving. Look-ups run in the background; anything that needs the mouse waits until you have stepped away, or asks.
 - **Watch (off by default):** Points out a likely mistake in programs you choose, such as a wrong label or a sum that is off. Your PC does the watching, and the model gets one picture when something changed and you pause. It only makes a remark, with **Show me**, **Fix it** and **Not a mistake**.
@@ -143,9 +152,11 @@ There are many more in the [MCP registry](https://registry.modelcontextprotocol.
 - **Undo:** Say "undo" to put moved and renamed files back, or to bring back the earlier version of the document you had open.
 - **Learns by Watching:** Say "watch me send the report", do it once, and it can repeat it without a model. If the screen has changed, a model finishes the job the same way. It notes names of buttons and what you type, never passwords, private windows or pictures.
 - **Connectors (MCP):** Add connectors once and use them with any model. They work without the mouse, so you can go on working meanwhile, and SkyHover asks before anything is changed. It can import the ones you have in Claude, Codex, Gemini, Antigravity or Cursor.
+- **A Short Tour:** Six pages with things to try, the first time you open it. Say "show me the tour" to see it again.
 - **Works With Screen Readers:** Speaks through NVDA or JAWS while one is running, on braille displays too. Ask "Where am I?", "What can I do here?" or "What changed?" for an instant answer.
 - **Finds a New Microphone:** Connect your earbuds after SkyHover has started, and it uses them the next time it listens.
 - **On-Device Voice Input (Parakeet Ultra):** Hands-free auto-VAD continuous mic (`Auto-Send`) or manual push-to-stop, transcribed 100% locally via ONNX Runtime. Automatically downloads on first launch (~670 MB, SHA-256 verified). In our tests it made about 30% fewer mistakes than Parakeet V3 with noise or other people talking.
+- **Hears the Languages You Speak:** Choose up to three of 25, so that English or French doesn't come out as Russian or Greek. Until you choose, it listens for all of them. Languages with the same letters, such as English and Dutch, can still be mixed up. Find it in **Settings > Voice**.
 - **Knows When You've Finished:** It weighs your words and how you say them ([Smart Turn](https://github.com/pipecat-ai/smart-turn), on your PC), so it waits while you think and answers sooner when you're done.
 - **One Request After Another:** Tap the microphone on your phone once, or say "SkyHover" at the PC, and keep talking. Each request is sent when you finish it, and waits its turn if a job is running. Say "that's all" to close the microphone. It also closes by itself, after a quiet minute on the phone and 20 seconds at the PC. Risky steps always ask first here.
 - **Starts While You Talk:** Reads your words as you speak and prepares the request at each short pause, but holds every action until you finish. Only opening an app or scrolling may happen sooner.
@@ -258,6 +269,8 @@ It never sees your password or sign-in token: signing in happens in each company
 ## Local Storage & Privacy
 
 SkyHover has no analytics or usage tracking. It connects to the AI service you picked, to Hugging Face and GitHub to download the speech and voice models, to Google's installer if you choose to set up Antigravity, and to the connectors you add. Your requests, and the screen text or screenshots needed to carry them out, go to the AI service you picked. Your voice is transcribed on your PC and the audio is not sent.
+
+**The names of your open windows** go along with a request, together with the program and the monitor each one is on, so that the model can find the right one. A window's name can say what is in it, such as the title of a web page, a document or an email. Password programs, private browser windows and the apps you chose to skip in **Settings > Memory and privacy** are left out.
 
 All configuration, saved workflows, optional persistent memory, logs, and optional API keys are stored only on your PC inside `%USERPROFILE%\.skyhover\` (`settings.json`, `workflows.json`, `memory.json`, `job.json`, `keys.json`, `connectors.json`, `phones.json`, `joblist.json`, `schedules.json`, `watch.json`, `usage.json`, `skyhover.log`). `keys.json` is plain text, so anyone who can open your Windows account can read it. Never share these files or attach them to an issue. With **Memory on**, your saved notes are sent to the AI service you picked with each request, and an API key is sent to the service it belongs to.
 

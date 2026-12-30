@@ -13,6 +13,8 @@ from collections import deque
 from collections.abc import Iterable
 from difflib import SequenceMatcher
 
+from . import languages
+
 # Words of everyday requests: they are what they are
 _PLAIN = frozenset(
     """a about after again all also an and any app are as at back be before between bottom but button by can change check click close code copy
@@ -124,6 +126,8 @@ def note(text: str, names: Iterable[str], close: Iterable[str] = (), also: Itera
             "screen or in the request confirms it, ask about that word first."
             if shaky else ""
         )
-        + " Go by what the user most likely means, given what is open and on screen. If a word makes no sense and nothing explains it, or two "
-        "readings would do different things that cannot be undone, do nothing yet and ask, quoting what you heard."
+        + languages.about()
+        + " Go by what the user most likely means, given what is open and on screen. If a word makes no sense, think of what sounds like it and "
+        "fits here; if that only shows, plays or switches something, do it. If it closes, renames, changes or sends something, ask first. If nothing explains it, or two readings would do different things that cannot be undone, do "
+        "nothing yet and ask, quoting what you heard."
     )

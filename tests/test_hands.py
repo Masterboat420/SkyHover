@@ -15,7 +15,7 @@ import skyhover.beside as beside_mod
 import skyhover.engine as engine_mod
 from freefall.commands import Command
 from freefall.types import DisplayGeometry
-from skyhover import hands, uia
+from skyhover import controls, hands, uia
 from skyhover.hands import Hands, reaches_everywhere
 from skyhover.wording import say
 from test_regressions import _FakeMonitor, _Run
@@ -105,17 +105,18 @@ class _Desk:
         self.front, self.raised, self.moved, self.gentle, self.windows = front, [], [], [], {MINE: (10, 10, 90, 90), THEIRS: (200, 10, 290, 90)}
         for name, what in {
             "front": lambda: self.front, "usable": lambda h: h in self.windows, "rect_of": lambda h: self.windows.get(h, (0, 0, 0, 0)),
-            "to_front": self.raise_, "move_to": self.move, "pointer_at": lambda: (7, 8), "put_pointer": lambda x, y: self.raised.append(("mouse", x, y)),
+            "to_front": self.raise_, "move_to": self.move, "pointer_at": lambda: self.mouse, "put_pointer": self.put_mouse,
             "root_at": lambda x, y: self.front, "keyboard_focus": lambda w: 0, "show": lambda h: None, "under_pointer": lambda: self.front,
             "send_click": lambda x, y, w: self.gentle.append((x, y)) or 5 if self.takes else 0, "send_wheel": lambda *a: False,
-            "belongs": lambda p, w: False,
+            "belongs": lambda p, w: False, "follows_mouse": lambda w: self.follows,
         }.items():  # fmt: skip
             monkeypatch.setattr(hands, name, what)
         monkeypatch.setattr(beside_mod, "open_windows", lambda own=(): [(h, f"w{h}", f"app{h}") for h in self.windows])
         monkeypatch.setattr(beside_mod, "process_of", lambda h: h)
         monkeypatch.setattr(beside_mod, "top_window_on", lambda area, own=(): next((h for h in self.windows if hands.inside(h, area)), 0))
         monkeypatch.setattr(uia, "chooser", None)
-        self.takes, self.engine = True, engine
+        self.takes, self.follows, self.engine = True, False, engine
+        self.mouse = (7, 8)
         engine._frame_provider, self._frames = None, engine._frame_provider
         engine._safe_capture = lambda seq, zoom=None: self._frames(seq)
 
@@ -123,6 +124,10 @@ class _Desk:
         self.front = hwnd
         self.raised.append(hwnd)
         return True
+
+    def put_mouse(self, x, y):
+        self.mouse = (x, y)
+        self.raised.append(("mouse", x, y))
 
     def move(self, hwnd, area):
         self.moved.append((hwnd, area))
@@ -199,10 +204,116 @@ def test_a_held_key_keeps_the_loan_until_it_is_let_go(desk):
     assert desk.front == THEIRS and not me.borrowing and engine._loan is None
 
 
-def test_nobody_there_means_the_real_mouse_as_before(desk):
+@pytest.fixture
+def same(desk, monkeypatch):
+    """They look on, in the very window SkyHover works in."""
     desk.engine.hands.reset(on=True)
     desk.engine.hands.go(MINE)
-    assert _do(desk, CLICK) == [None] and desk.gentle == [] and [e.kind for e in desk.run.posted][-1] == "mouse_up"
+    desk.engine._mouse_left = None
+    real = engine_mod.Executor.execute
+
+    async def _moves(self, cmd, frame):
+        out = await real(self, cmd, frame)
+        if "x" in cmd.args:
+            desk.mouse = (50, 60)
+        return out
+
+    monkeypatch.setattr(engine_mod.Executor, "execute", _moves)
+    return desk
+
+
+def _kinds(desk):
+    return [e.kind for e in desk.run.posted]
+
+
+def test_their_mouse_stays_put_in_a_window_they_share(same):
+    assert not same.engine.hands.beside
+    assert _do(same, CLICK) == [None] and len(same.gentle) == 1 and same.run.posted == [] and same.mouse == (7, 8)
+
+
+def test_a_program_that_needs_the_real_mouse_gives_it_back(same):
+    same.takes = False
+    assert _do(same, CLICK) == [None] and _kinds(same)[-1] == "mouse_up"
+    assert same.raised == [("mouse", 7, 8)] and same.engine._mouse_left is None and not same.engine.hands.borrowing
+
+
+def test_the_mouse_is_not_put_back_out_of_their_hand(same):
+    same.follows, same.takes = True, False
+    _do(same, CLICK)
+    assert same.raised == [] and same.engine._mouse_left == ((7, 8), (50, 60)), "Fusion measures from where it is"
+    same.mouse = (300, 300)  # they took it
+    same.engine._mouse_home()
+    assert same.raised == [] and same.engine._mouse_left is None
+
+
+def test_a_mouse_left_for_a_program_goes_home_when_the_job_ends(same):
+    same.follows, same.takes = True, False
+    _do(same, CLICK, CLICK)
+    same.engine._mouse_home()
+    assert same.raised == [("mouse", 7, 8)]
+
+
+def test_pointing_at_something_stays_until_the_next_step(same):
+    same.takes = False
+    _do(same, Command("move", {"x": 20, "y": 20}, "move 20 20"))
+    assert same.raised == [] and same.mouse == (50, 60)
+    _do(same, CLICK)
+    assert same.raised == [("mouse", 7, 8)]
+
+
+def test_it_waits_for_a_moving_mouse_but_not_for_ever(same, monkeypatch):
+    same.takes = False
+    same.engine.hands.used("mouse_move", 0)
+    began = time.monotonic()
+    _do(same, CLICK)
+    assert 0.3 <= time.monotonic() - began < 2
+    monkeypatch.setattr(hands, "SHARED_WAIT_S", 0.2)
+    monkeypatch.setattr(same.engine.hands, "quiet", lambda: False)
+    began = time.monotonic()
+    assert _do(same, CLICK) == [None] and time.monotonic() - began < 2
+
+
+def test_filling_a_field_types_without_the_mouse(same):
+    went = []
+
+    async def _rest():
+        went.append("rest")
+
+    async def _all():
+        went.append("all")
+
+    async def _go():
+        ex = engine_mod.Executor(same.engine._backend_factory(), engine_mod.SessionClock(), live=True)
+        for _ in range(2):
+            await same.engine._hand([CLICK, KEYS], ex, same._frames(1), work_through=_all, after_click=_rest)
+            same.takes = False
+        same.engine.hands._watch_until = 0
+
+    asyncio.run_coroutine_threadsafe(_go(), same.engine._loop).result(10)
+    assert went == ["rest", "all"] and len(same.gentle) == 1
+
+
+def test_a_field_is_reached_without_the_mouse_only_if_the_exact_spot_does_not_matter(same, monkeypatch):
+    same.takes, focused = False, []
+    field = controls.Control("Edit", "Address", (0, 0, 40, 40), ref=object())
+    monkeypatch.setattr(controls.shared, "focus", lambda c: focused.append(c.name) or True)
+
+    async def _go(**more):
+        ex = engine_mod.Executor(same.engine._backend_factory(), engine_mod.SessionClock(), live=True)
+        await same.engine._hand([CLICK], ex, same._frames(1), control=field, **more)
+        same.engine.hands._watch_until = 0
+
+    run = lambda **more: asyncio.run_coroutine_threadsafe(_go(**more), same.engine._loop).result(10)  # noqa: E731
+    run()
+    assert focused == [] and _kinds(same)[-1] == "mouse_up", "a click in a text puts the cursor right there"
+    same.run.posted.clear()
+    run(after_click=lambda: None)
+    assert focused == ["Address"] and same.run.posted == []
+
+
+def test_switched_off_the_real_mouse_works_as_before(same):
+    same.engine.hands.reset(on=False)
+    assert _do(same, CLICK) == [None] and same.gentle == [] and _kinds(same)[-1] == "mouse_up" and same.raised == []
 
 
 TWO = [DisplayGeometry(1, 0.0, 0.0, 150.0, 100.0, 1.0, True), DisplayGeometry(2, 150.0, 0.0, 150.0, 100.0, 1.0, False)]

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QInputDialog, QLabel, Q
 
 from freefall.capture.displays_win import list_displays
 
-from . import accounts, connectors, correct, fusion, natural_voice, warm_voice
+from . import accounts, connectors, correct, fusion, languages, natural_voice, warm_voice
 from .config import (
     KEYS_PATH,
     LOGO_ICO_PATH,
@@ -42,6 +42,7 @@ from .providers import detect_installed_clis, is_warm_cli_provider
 from .settings_window import Combo, SettingsWindow, button
 from .setup_window import SetupWindow
 from .theme import Switch, pixmap
+from .tour import TourWindow, asked as asks_for_tour
 from .undo import wants_undo
 from . import screenreader, teach, whereabouts
 from .uia import extract_foreground_uia
@@ -52,6 +53,7 @@ from .workflows import WorkflowStore
 
 _VOICE_STOP_PHRASES = frozenset({"stop", "cancel", "abort", "never mind", "nevermind", "pause", "shut up",
     "arrête", "arrete", "arrête-toi", "arrêter", "arrêtez", "annule", "annuler", "laisse tomber", "stoppe"})
+_HUM = re.compile(r"^\W*(?:u+[hm]+|h+m+|e+r+m?|a+h+|euh+|m+h*m+|heu+)?\W*$", re.I)  # no answer yet
 WM_HOTKEY = 0x0312
 MOD_ALT, MOD_CONTROL, MOD_SHIFT = 0x0001, 0x0002, 0x0004
 VK_SPACE = 0x20
@@ -185,12 +187,15 @@ class SkyHoverUI(QObject):
         self.pointer = Pointer()
         self._labels: list[str] = []  # what there is to choose from, while a question about the screen is open
         self._chosen: marks.Answer | None = None
+        self._ringed = False  # the open question is about things ringed on the screen
+        self._takes_words = False  # a yes or no that may also be answered in other words
         self.window = SettingsWindow()
         self.window.setWindowIcon(make_tray_icon())
         self._pending_approval: tuple[asyncio.AbstractEventLoop, asyncio.Future] | None = None
         self._pending_choice: tuple[asyncio.AbstractEventLoop, asyncio.Future] | None = None
         self._lead = ""  # the model doing the current job
         self.setup: SetupWindow | None = None
+        self.tour: TourWindow | None = None
         self.speech_ready = True  # the app sets this to False while the speech model loads
         self._speech_note = ""
         self._by_voice = False  # the last request was spoken, so an answer probably is too
@@ -265,6 +270,9 @@ class SkyHoverUI(QObject):
         self.window.close()
         if self.setup:
             self.setup.close()
+        if self.tour:
+            self.tour.blockSignals(True)  # closing SkyHover is not the end of the tour
+            self.tour.close()
         self.island.close()
 
     # Wiring --------------------------------------------------------------------
@@ -284,6 +292,7 @@ class SkyHoverUI(QObject):
         i.settings_clicked.connect(lambda: self._open_settings("Models"))
         i.decided.connect(self._on_decided)
         i.chosen.connect(self._on_chosen)
+        i.worded.connect(self._on_worded)
         self.rings.picked.connect(i.choose)
         self.rings.on_windows = self._own_rings
         i.moved.connect(self._on_moved)
@@ -363,6 +372,7 @@ class SkyHoverUI(QObject):
         w.hard_model_combo.currentIndexChanged.connect(lambda: self._save(hard_model=str(w.hard_model_combo.currentData())))
         w.fusion_btn.clicked.connect(self._on_fusion)
         w.accounts_btn.clicked.connect(self.open_setup)
+        w.tour_btn.clicked.connect(self.open_tour)
         w.shown.connect(self._refresh_fusion)
         w.helpers_switch.toggled.connect(self._on_helpers)
         w.max_helpers_combo.currentIndexChanged.connect(lambda: self._save(max_helpers=w.max_helpers_combo.currentData()))
@@ -389,6 +399,8 @@ class SkyHoverUI(QObject):
         w.voice_combo.currentIndexChanged.connect(self._on_voice_choice)
         w.french_combo.currentIndexChanged.connect(self._on_voice_choice)
         w.speed_combo.currentIndexChanged.connect(self._on_voice_choice)
+        for combo in w.language_combos:
+            combo.currentIndexChanged.connect(self._on_languages)
         w.names_edit.editingFinished.connect(
             lambda: self._save(known_names=[n.strip() for n in w.names_edit.text().split(",") if n.strip()][:60])
         )
@@ -447,6 +459,7 @@ class SkyHoverUI(QObject):
         w.guide_switch.setChecked(s.eyes_free)
         w.voice_combo.pick(s.voice_name)
         w.french_combo.pick(s.voice_french)
+        self._show_languages()
         w.names_edit.setText(", ".join(s.known_names))
         w.speed_combo.pick(min((w.speed_combo.itemData(i) for i in range(w.speed_combo.count())), key=lambda v: abs(v - s.voice_speed)))
         w.memory_switch.setChecked(s.persistent_memory)
@@ -649,6 +662,28 @@ class SkyHoverUI(QObject):
         self._append_log("info", self.engine.screen_cache.history_block() or "No earlier screens are kept right now.")
         self._open_settings("Activity")
 
+    def _on_languages(self) -> None:
+        self._choose_languages([str(c.currentData() or "") for c in self.window.language_combos])
+
+    def _choose_languages(self, picked: list[str]) -> None:
+        self._save(spoken_languages=languages.valid(picked) if picked[0] else [])
+        self._show_languages()
+
+    def _show_languages(self) -> None:
+        """What is chosen, without gaps or the same one twice. From now on speech is heard as these."""
+        mine = self.settings.spoken_languages
+        languages.choose(mine)
+        if main := languages.main():
+            self.engine.speaker_language = self.speaker.language = main
+        for n, combo in enumerate(self.window.language_combos):
+            combo.blockSignals(True)
+            combo.pick(mine[n] if n < len(mine) else "")
+            combo.setEnabled(n <= len(mine))
+            combo.blockSignals(False)
+        self.window.more_languages_row.setVisible(bool(mine))
+        if self.tour is not None:
+            self.tour.show_languages(mine)
+
     def _on_blocked(self) -> None:
         apps = [a.strip() for a in self.window.blocked_edit.text().split(",") if a.strip()]
         if apps != self.settings.cache_blocked_apps:
@@ -690,7 +725,7 @@ class SkyHoverUI(QObject):
         if self._chat_mic:
             self._answer_timer.start(CHAT_QUIET_MS)  # time to react to what was said
         if self.island.confirming:
-            self.island.restart_countdown(60 if self.settings.eyes_free else 30)  # time to answer, not to listen
+            self.island.restart_countdown(60 if self.settings.eyes_free or self.island.choosing else 30)  # time to answer, not to listen
         if self._wants_answer:
             self._listen_for_answer()
 
@@ -733,8 +768,11 @@ class SkyHoverUI(QObject):
                 tell(self._question)
                 return True
             n = marks.picked(text, self._labels)
-            if n is None and len(text.split()) < 2:
-                tell(say("say_number", lang))
+            if n is None and self.engine.is_running and text.lower().strip(" .,!?") in _VOICE_STOP_PHRASES - {"pause"}:
+                self.engine.stop("Stopped by voice")
+                return True
+            if n is None and (len(text.split()) < 2 if self._ringed else _HUM.match(text)):
+                tell(say("say_number" if self._ringed else "own_words" if self._labels else "say_it", lang))
                 return True
             self._spoken_answer = True
             if n is None:  # not one of the choices, but something the model should hear
@@ -747,6 +785,15 @@ class SkyHoverUI(QObject):
             if self._pending_approval is not None and correct.changes(text):  # "no wait, the other one"
                 self._spoken_answer = True
                 self.routine.change(text, spoken=True, remote=self._remote, careful=True)
+                return True
+            if self._takes_words and len(text.split()) >= 2:  # neither yes nor no, but it says what they do mean
+                self._spoken_answer, self._chosen = True, marks.Answer(words=text)
+                self.island.decide(False)
+                return True
+            buttons = [self.island.allow_btn.text(), self.island.deny_btn.text()]
+            if self._choice is not None and (n := marks.by_name(text, buttons)) is not None:  # "this job", "after"
+                self._spoken_answer = True
+                self.island.decide(n == 0)
                 return True
             tell(say("unclear", lang))
         else:
@@ -853,7 +900,7 @@ class SkyHoverUI(QObject):
         """Read the control the keyboard is on in SkyHover's own windows, unless a screen reader does."""
         if new is None or not self.settings.eyes_free or screen_reader_running():
             return
-        if new.window() not in (self.window, self.setup):
+        if new.window() not in (self.window, self.setup, self.tour):
             return
         name = new.accessibleName() or (new.text() if hasattr(new, "text") else "")
         state = ""
@@ -899,7 +946,36 @@ class SkyHoverUI(QObject):
             self.setup.close()
         self.engine.warm_up_provider()
         self.fetch_voice()
+        if self.settings.tour_seen:
+            self.open_ask()
+        else:
+            self.open_tour()
+
+    def open_tour(self) -> None:
+        if self.tour is None:
+            self.tour = TourWindow()
+            self.tour.setWindowIcon(make_tray_icon())
+            self.tour.tried.connect(self._try_out)
+            self.tour.wanted.connect(self._open_settings)
+            self.tour.spoken.connect(self._choose_languages)
+            self.tour.announce.connect(lambda text: (self.speaker.stop(), self.speaker.speak(text, "en")) if self.settings.eyes_free else None)
+            self.tour.over.connect(self._tour_over)
+            self.engine.exclude_hwnds.append(int(self.tour.winId()))
+        w = self.window
+        self.tour.open(ask_keys=w.ask_keys.text(), voice_keys=w.voice_keys.text(), spoken=self.settings.spoken_languages)
+
+    def _try_out(self, words: str) -> None:
+        """An example from the tour, for the user to send."""
         self.open_ask()
+        if self.island.asking:
+            self.island.input.setText(words)
+
+    def _tour_over(self) -> None:
+        self.speaker.stop()
+        first = not self.settings.tour_seen
+        self._save(tour_seen=True)
+        if first and not self.engine.is_running:
+            self.open_ask()
 
     # Asking ----------------------------------------------------------------------
 
@@ -1015,6 +1091,10 @@ class SkyHoverUI(QObject):
             return
         self.island.input.clear()
         self.close_ask()
+        if self._watcher is None and not remote and asks_for_tour(text):
+            self.engine.drop_prepared()
+            self.open_tour()
+            return
         if self._watcher is not None:
             if teach.says_finished(text) or text.lower().strip(" .,!?") in _VOICE_STOP_PHRASES:
                 self.end_lesson(teach.says_finished(text))
@@ -1254,7 +1334,7 @@ class SkyHoverUI(QObject):
         """A question from SkyHover itself, on the same card as permissions. `private`: not shown on phones."""
         if private:
             self._remote = False
-        self._choice = then
+        self._choice, self._takes_words = then, False
         if not self.island.isVisible():
             self.island.show()
         self.island.ask_permission(text, reason, title=title, yes=yes, no=no, seconds=seconds, silence=silence)
@@ -1372,7 +1452,7 @@ class SkyHoverUI(QObject):
 
     def _own_rings(self, hwnds: list[int]) -> None:
         """The rings are ours, like the island: never something to click or read."""
-        kept = [int(w.winId()) for w in (self.island, self.overlay, self.window, self.pointer, self.setup) if w is not None]
+        kept = [int(w.winId()) for w in (self.island, self.overlay, self.window, self.pointer, self.setup, self.tour) if w is not None]
         self.engine.exclude_hwnds = kept + hwnds
 
     def _on_marks(self, rings: list, hwnd: int) -> None:
@@ -1381,26 +1461,43 @@ class SkyHoverUI(QObject):
             self.island.go_home()
 
     def _on_choice(self, question: str, labels: list, payload: object) -> None:
-        """Something could mean several things, or the model wants a yes for exactly this."""
+        """Something could mean several things, or the model wants a yes for exactly this, or it asks what was meant."""
+        if (own := self._choice) is not None:  # as with permissions: ours must not get the answer to this
+            self._choice = None
+            own(False)
+        self._chosen, self._ringed = None, bool(self.rings.marks)
         if len(labels) == 1:
             self._pending_approval = None
-            self._ask(
-                question, labels[0], "Ringed on the screen", "Yes, do it", "Not this", aloud=question, seconds=60,
-                then=lambda yes: self._answer_choice(payload, marks.Answer(pick=0) if yes else None if self.island.timed_out else marks.Answer()),
-            )  # fmt: skip
+
+            def _one(yes: bool) -> None:
+                words, self._chosen = self._chosen, None
+                self._answer_choice(payload, marks.Answer(pick=0) if yes else words or (None if self.island.timed_out else marks.Answer()))
+
+            why = "Ringed on the screen" if self._ringed else "You can also say what you meant"
+            self._ask(question, labels[0], why, "Yes, do it", "Not this", aloud=question, seconds=60, then=_one)
+            self._takes_words = True
             self.island.make_room(self.rings.places)
             return
-        self._labels, self._chosen = labels, None
+        self._labels = labels
         self._pending_choice = payload
         if not self.island.isVisible():
             self.island.show()
         self._remember_window()
-        self.island.ask_choice(question, labels)
+        self.island.ask_choice(question, labels, ringed=self._ringed)
         self.island.make_room(self.rings.places)
-        self.phone.question(question, "", "Ringed on the screen", "", "None of these", options=labels)
         lang = self.engine.speaker_language
         names = " ".join(f"{n}: {label}." for n, label in enumerate(labels, 1) if label)
-        self._ask_aloud(f"{question} {names if self.settings.eyes_free else ''} {say('say_number', lang)}")
+        self.phone.question(
+            question, "", "Ringed on the screen" if self._ringed else "Tap one, or say or type what you meant" if labels else "Say or type your answer",
+            "", "None of these" if labels else "Never mind", options=labels, aloud="" if self._ringed else f"{question} {names}",
+        )  # fmt: skip
+        how = say("say_number" if self._ringed else "own_words" if labels else "say_it", lang)
+        self._ask_aloud(" ".join(part for part in (question, names if self.settings.eyes_free else "", how) if part))
+
+    def _on_worded(self, text: str) -> None:
+        """Typed on the card instead of choosing."""
+        self._chosen = marks.Answer(words=text)
+        self.island.choose(-1)
 
     def _on_chosen(self, n: int) -> None:
         self.phone.question()
@@ -1827,6 +1924,7 @@ class SkyHoverUI(QObject):
                 _add(wf.name, lambda n=wf.name: self._run_workflow(n))
         menu.addSeparator()
         _add("Settings", self._open_settings)
+        _add("Tour of SkyHover", self.open_tour)
         _add("Restart SkyHover", self.restart)
         _add("Quit SkyHover", self.quit)
 

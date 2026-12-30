@@ -12,6 +12,7 @@ from typing import Any
 
 from freefall.config import Config as FreefallConfig
 
+from . import languages
 from .screen_cache import DEFAULT_BLOCKED_APPS
 
 
@@ -92,6 +93,7 @@ VALID_VISION_MODES = ("auto", "always")
 @dataclass
 class SkyHoverSettings:
     setup_done: bool = False  # the first-start screen was completed
+    tour_seen: bool = False  # the tour was shown, to the end or not
     provider: str = "claude-code:sonnet"
     mode: str = "dry-run"
     safety_mode: str = "safety"
@@ -137,6 +139,7 @@ class SkyHoverSettings:
     eyes_free: bool = False  # voice guidance: everything is spoken, for people who cannot see the screen
     known_names: list[str] = field(default_factory=list)  # names to listen for: people, projects, programs
     use_screen_reader: bool = True  # speak through NVDA or JAWS while one is running
+    spoken_languages: list[str] = field(default_factory=list)  # what the user speaks, the main one first; empty = any, see languages.py
     voice_name: str = "anna"  # for English: anna, vera (warm), F1-F5, M1-M5 or "windows"
     voice_french: str = "estelle"  # for French: estelle (warm), F1-F5, M1-M5 or "windows"
     voice_speed: float = 1.05
@@ -183,6 +186,7 @@ class SkyHoverSettings:
             cfg.safety_mode = "safety"
         if cfg.vision_mode not in VALID_VISION_MODES:
             cfg.vision_mode = "auto"
+        cfg.spoken_languages = languages.valid(cfg.spoken_languages)
         if not str(cfg.display_mode).strip():
             cfg.display_mode = "active"
         else:

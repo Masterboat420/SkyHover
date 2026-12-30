@@ -13,6 +13,8 @@ import importlib.util
 import sys
 import time
 
+from . import languages
+
 LLKHF_INJECTED = 0x10
 LLMHF_INJECTED = 0x01
 
@@ -125,6 +127,8 @@ def local_speech():
         )
     mod.MODELS.setdefault(ULTRA, _ultra(mod.LocalModel))
     mod.runtime_available = _speech_runtime_available
+    if importlib.util.find_spec("onnx_asr") is not None:
+        languages.patch_speech()
     return mod
 
 

@@ -1,7 +1,7 @@
 """SkyHover's own mouse and keyboard, for working beside a person who uses the same PC.
 
-Windows has one mouse pointer and one front window. While the person works somewhere else, a step
-is therefore done in the gentlest way the program takes:
+Windows has one mouse pointer and one front window. A step is therefore done in the gentlest way the
+program takes, also while the person only looks on or uses the same window:
 
 1. sent straight to the program's window, which moves nothing and leaves the person's window in front;
 2. pressed through Windows' accessibility interface;
@@ -28,6 +28,7 @@ Area = tuple[int, int, int, int]  # left, top, width, height
 QUIET_S = 0.4  # hands off for this long before the mouse is borrowed
 QUIET_KEYS_S = 0.9  # and this long after typing
 BORROW_WAIT_S = 25.0
+SHARED_WAIT_S = 3.0  # the same while they are in SkyHover's window, where a job is what they are waiting for
 AWAY_S = 180.0  # somebody who has not touched the PC for this long is not using it
 WATCH_S = 2.5  # a window that opens this soon after a step came from that step
 WATCH_OPEN_S = 10.0  # programs take longer to start
@@ -158,6 +159,17 @@ def show(hwnd: int) -> None:
     _user32().ShowWindow(hwnd, 4)
 
 
+def whereabouts(hwnd: int, monitors: Sequence[tuple[str, Area]]) -> str:
+    """"monitor 2, full screen", for the model. Full screen is a window without its bar over a whole monitor."""
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    if _user32().IsIconic(hwnd):
+        return "minimized"
+    name, area = next(((name, area) for name, area in monitors if inside(hwnd, area)), ("", (0, 0, 0, 0)))
+    full = bool(area[2]) and rect_of(hwnd) == (area[0], area[1], area[0] + area[2], area[1] + area[3]) and not _user32().IsZoomed(hwnd)
+    return ", ".join(part for part in (f"monitor {name}" if name and len(monitors) > 1 else "", "full screen" if full else "") if part)
+
+
 def move_to(hwnd: int, area: Area) -> bool:
     """Put a window on a monitor, as large as it was if it fits, without bringing it forward."""
     if sys.platform != "win32" or not usable(hwnd):
@@ -228,9 +240,14 @@ def takes_messages(hwnd: int, text: bool = False) -> bool:
     """Whether this kind of window is known to take clicks, or `text`, that are sent to it."""
     if sys.platform != "win32" or not hwnd or not (_TAKES_TEXT_RE if text else _TAKES_RE).match(_kind(hwnd)):
         return False
+    return not follows_mouse(hwnd)
+
+
+def follows_mouse(hwnd: int) -> bool:
+    """Whether this program draws and measures from where the real mouse is."""
     from .uia import _process_name_for_pid, process_of
 
-    return re.sub(r"\.exe$", "", _process_name_for_pid(process_of(hwnd)).lower()) not in _REAL_MOUSE_ONLY
+    return re.sub(r"\.exe$", "", _process_name_for_pid(process_of(hwnd)).lower()) in _REAL_MOUSE_ONLY
 
 
 def _pair(x: int, y: int) -> int:

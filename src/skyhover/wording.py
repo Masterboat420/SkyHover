@@ -33,6 +33,8 @@ _EN_FR: dict[str, tuple[str, str]] = {
     "watching": ("I'm watching. Do it the way you always do, and say done at the end.", "Je regarde. Fais-le comme d'habitude, et dis fini à la fin."),
     "which_one": ("Which one do you mean?", "Lequel veux-tu dire ?"),
     "say_number": ("Say a number, or none of these.", "Dis un numéro, ou aucun."),
+    "own_words": ("Say one of them, or tell me what you meant.", "Dis lequel, ou dis-moi ce que tu voulais."),
+    "say_it": ("Tell me what you meant.", "Dis-moi ce que tu voulais."),
     "need_mouse": ("The rest of this needs the mouse and keyboard. Is now a good time?", "Pour la suite, il me faut la souris et le clavier. C'est un bon moment ?"),
     "bring_over": ("{app} is on another monitor. Move it to mine?", "{app} est sur un autre écran. Je le déplace sur le mien ?"),
     "no_monitor": ("The monitor I may use is switched off or not connected. You can change it in Settings, Behaviour.",

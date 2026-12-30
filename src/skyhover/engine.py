@@ -39,7 +39,7 @@ from freefall.safety.gate import SafetyGate, Verdict
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
-from . import fusion, hearing, held, marks, power, serious, teach, usage
+from . import fusion, hearing, held, languages, marks, power, serious, teach, usage
 from .connectors import TOOLS_RE, USE_RE, Connectors
 from .apps import installed, words
 from .compat import patch_input_hooks
@@ -186,7 +186,7 @@ def valid_step(line: str) -> bool:
 
 def _parse_own(line: str) -> Command | None:
     """Lines that SkyHover adds to Freefall's grammar."""
-    return _parse_control(line) or _try_parse_custom_focus(line)
+    return _parse_control(line) or _try_parse_custom_focus(line) or _parse_monitor(line)
 
 
 def _try_parse_custom_focus(line: str) -> Command | None:
@@ -197,6 +197,18 @@ def _try_parse_custom_focus(line: str) -> Command | None:
     if not target or target.startswith("#"):
         return None
     return Command("focus", {"target": target}, f'focus "{target}"')
+
+
+_MONITOR_RE = re.compile(r'^\s*monitor\s+#?(\d{1,2})(?:\s+"((?:[^"\\]|\\.)+)")?\s*$', re.I)
+
+
+def _parse_monitor(line: str) -> Command | None:
+    """`monitor 2 "Harbour map"`: put that window there. Without a name it is the active one."""
+    m = _MONITOR_RE.match(line)
+    if m is None:
+        return None
+    target = re.sub(r"\\(.)", r"\1", m[2] or "").strip()
+    return Command("monitor", {"to": int(m[1]), "target": target}, f"monitor {int(m[1])}" + (f" {quote(target)}" if target else ""))
 
 
 _HELPER_RE = re.compile(r'^\s*helper\s+"((?:[^"\\]|\\.)+)"\s*$', re.I)
@@ -358,6 +370,8 @@ def _step_text(cmd: Command, controls: Sequence[tuple[str, int, int]] = ()) -> s
     if cmd.verb in ("open", "focus"):
         target = str(a.get("text") or a.get("target") or "")
         return f"{'Opening' if cmd.verb == 'open' else 'Switching to'} {target[:40]}"
+    if cmd.verb == "monitor":
+        return f"Moving {str(a['target'])[:40] or 'the window'} to monitor {a['to']}"
     if cmd.verb == "control":
         name = str(a.get("shown") or a.get("name") or "")[:40]
         if a["op"] in ("set", "type"):
@@ -1009,6 +1023,7 @@ class SkyHoverEngine(Beside):
         self.hands = hands.Hands()  # the window it works in, and the one the user is in
         self._windows_before: set[int] = set()  # open before the last step
         self._loan: tuple[tuple[int, int], int] | None = None  # to give back: where the mouse was, and the user's window
+        self._mouse_left: tuple[tuple[int, int], tuple[int, int]] | None = None  # in one shared window: where they had it, where we left it
         self._minder: asyncio.Task | None = None
         self.more = More()  # what the user says about the running job
         self._waiting: tuple[asyncio.Task, Any] | None = None  # the job and its model, while that is only thinking
@@ -1759,7 +1774,7 @@ class SkyHoverEngine(Beside):
                 self.cb.on_marks([], 0)
                 await asyncio.sleep(RINGS_GONE_S)
 
-    async def _ask_on_screen(self, question: str, wanted: list[marks.Mark]) -> marks.Answer | None:
+    async def _ask_on_screen(self, question: str, wanted: list[marks.Mark], choices: list[str]) -> marks.Answer | None:
         """Show what the model means, and wait for the user to choose. None: nobody answered."""
         if self.cb.on_choice is None:
             return None
@@ -1767,7 +1782,7 @@ class SkyHoverEngine(Beside):
         self._log("say", question)
         self.cb.on_marks(wanted, self._last_target_hwnd)
         try:
-            return await self.cb.on_choice(question, [m.label for m in wanted])
+            return await self.cb.on_choice(question, choices)
         finally:
             self.cb.on_marks([], 0)
             await asyncio.sleep(RINGS_GONE_S)
@@ -2002,13 +2017,13 @@ class SkyHoverEngine(Beside):
         feedback_lines: list[str] = []
         usage.begin(self.usage, "scheduled" if self._alone else "jobs")
         try:
-            self.speaker_language = self.speaker.language = spoken_language(task_text, self.speaker_language)
+            self.speaker_language = self.speaker.language = languages.spoken(spoken_language(task_text, self.speaker_language), self.speaker_language)
             self.cb.on_activity("task", {"title": task_text})
             self.cb.on_state("thinking", task_text[:60])
             self._log("user", f"> {task_text}")
             self._secret_cmds = []
             self.hands.reset(on=self.settings.own_hands and self.settings.mode == "drive")
-            self._loan = None
+            self._loan = self._mouse_left = None
             if self.only_monitor() and self._frame_provider is None and self.its_area() == (0, 0, 0, 0):
                 self._log("error", "The only monitor SkyHover may use is not connected.")
                 end_text = say("no_monitor", self.speaker_language)
@@ -2270,6 +2285,8 @@ class SkyHoverEngine(Beside):
                     ctx_text = uia_block + "\n\n" + ctx_text
                 if turn == 1 and (recent := self.screen_cache.history_block()):
                     ctx_text = recent + "\n\n" + ctx_text
+                if live and (turn == 1 or not is_warm_cli_provider(active_provider_spec)) and (others := await asyncio.to_thread(self.other_windows)):
+                    ctx_text = others + "\n\n" + ctx_text
                 if live and (place := self.about_the_place()):
                     ctx_text += "\n\n" + place
                 if self.own_area is not None and not self.settings.hide_from_recordings:
@@ -2352,6 +2369,7 @@ class SkyHoverEngine(Beside):
                 wait_helpers = False
                 carry_on = ""
                 asking = ""
+                offered: list[str] = []  # answers to choose from, when nothing on the screen is meant
                 marked: list[marks.Mark] = []
                 stronger = False
                 tool_calls: list[tuple[str, str, str]] = []
@@ -2362,7 +2380,7 @@ class SkyHoverEngine(Beside):
 
                 async def _handle_streamed_line(raw_norm: str) -> None:
                     nonlocal step_ok, hit_done, done_text, said, look, zoom, helpers_sent, wait_helpers, carry_on, own_plan
-                    nonlocal stronger, script, script_code, turns_since_plan, checked, asking
+                    nonlocal stronger, script, script_code, turns_since_plan, checked, asking, offered
                     if script is not None:
                         if _SCRIPT_END_RE.match(raw_norm):
                             script_code, script = "\n".join(script), None
@@ -2397,10 +2415,10 @@ class SkyHoverEngine(Beside):
                         if place is not None and len(marked) < marks.MOST:
                             marked.append(place)
                         return
-                    if asks_here and (asked_what := marks.parse_ask(raw_norm)):
-                        asking = asked_what
+                    if asks_here and (asked_what := marks.parse_ask(raw_norm))[0]:
+                        asking, offered = asked_what
                         return
-                    if marked:
+                    if marked or asking:
                         return  # a step for something it still has to ask about
                     if helper_limit and _WAIT_HELPERS_RE.match(raw_norm):
                         wait_helpers = True
@@ -2599,13 +2617,15 @@ class SkyHoverEngine(Beside):
                 if asking and step_ok and not hit_done and not self._killswitch.stopped:
                     await held.go_ahead()
                     questions += 1
-                    answer = await self._ask_on_screen(asking, marked)
+                    choices = offered if offered and len(marked) < 2 else [m.label for m in marked]
+                    answer = await self._ask_on_screen(asking, marked, choices)
                     if self._killswitch.stopped:
                         break
                     if answer is None or questions > MAX_QUESTIONS:  # the job ends with the question, and any later answer goes on from there
-                        done_text, ok, done_seen = asking if asking.endswith("?") else asking + "?", True, True
+                        rest = f" {' / '.join(offered)}" if offered and choices is offered else ""
+                        done_text, ok, done_seen = asking + rest if (asking + rest).endswith("?") else f"{asking}{rest}?", True, True
                         break
-                    feedback_lines[:] = [marks.told(asking, marked, answer)]
+                    feedback_lines[:] = [marks.told(asking, choices, answer)]
                     history_lines.append(f"ask {quote(asking)}")
                     idle_since_nudge = False
                     turn -= 1  # asking is not a step
@@ -2801,6 +2821,7 @@ class SkyHoverEngine(Beside):
             if self._loan is not None:
                 with contextlib.suppress(Exception):
                     await self._pay_back()
+            self._mouse_home()
             self.hands.on = False
             self.cb.on_pointer(0, 0, "gone")
             if monitor is not None:
@@ -3052,6 +3073,17 @@ class SkyHoverEngine(Beside):
             else:
                 self._log("act", f"[{mode}] would focus {target!r}")
             return True, False
+
+        if cmd.verb == "monitor":
+            self.cb.on_activity("step", {"text": _step_text(cmd)})
+            if not live:
+                self._log("act", f"[{mode}] would do: {cmd.raw}")
+                return True, False
+            problem = await self._to_monitor(cmd.args["to"], cmd.args["target"], lambda name: _window_called(name, self.exclude_hwnds))
+            self._log("warn" if problem else "act", f"[drive] {cmd.raw}{': ' + problem if problem else ''}", private=f"[drive] monitor {cmd.args['to']}")
+            if problem:
+                self._problem, self._open_failed = f"The window was not moved: {problem}.", True
+            return not problem, False
 
         if cmd.verb == "control":
             return await self._use_control(cmd, gate=gate, executor=executor, mapping=mapping, frame=frame, mode=mode, context=context, live=live)
@@ -3324,8 +3356,8 @@ class SkyHoverEngine(Beside):
                 steps += [step for step in [parse_line("press delete")] if isinstance(step, Command)]
             typing = Command("type", {"text": text}, "type") if text else None
 
-            async def _all() -> str | None:
-                for step in steps:
+            async def _all(first: int = 0) -> str | None:
+                for step in steps[first:]:
                     if problem := (await executor.execute(step, here)).error:
                         return problem
                 if typing is None:
@@ -3336,7 +3368,7 @@ class SkyHoverEngine(Beside):
                 return (await executor.execute(typing, here)).error
 
             with _clicks_pass_through(self.exclude_hwnds, [spot]):
-                error = await self._hand([*steps, *([typing] if typing else [])], executor, here, control=control, work_through=_all)
+                error = await self._hand([*steps, *([typing] if typing else [])], executor, here, control=control, work_through=_all, after_click=lambda: _all(1))
             if error:
                 self._log_cmd("error", f"Failed '{{}}': {error}", cmd)
                 self._problem = f'I couldn\'t use "{el.name}": {error}.'

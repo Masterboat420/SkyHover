@@ -651,7 +651,7 @@ function render() {
     $("yes").textContent = q.yes;
     $("no").textContent = q.no;
     const options = q.options || [];
-    show($("yes"), !options.length);
+    show($("yes"), !options.length && Boolean(q.yes));  // else it is answered in words
     show($("choices"), options.length > 0);
     if (q.id !== asked) $("choices").replaceChildren(...options.map((name, n) => {
       const b = document.createElement("button");

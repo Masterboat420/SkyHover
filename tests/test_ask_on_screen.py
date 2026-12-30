@@ -116,6 +116,43 @@ def test_marks_without_a_question_still_ask(ask):
     assert ask.run.asked[0][0] == "Which one do you mean?" and not ask.run.posted
 
 
+MISHEARD = 'ask "I heard \'announce the video\'. What should I do?" "Pause the video" "Read out its title"\nclick 20 20\n'
+
+
+@pytest.mark.parametrize("line, question, answers", [
+    ('ask "Which pond?"', "Which pond?", []),
+    ('ask "Which one?" "Mill Pond" "Otter Pond"', "Which one?", ["Mill Pond", "Otter Pond"]),
+    ('ask "Which one?" | "A", "B", "B"', "Which one?", ["A", "B"]),
+    ('ask "I heard \\"sail\\". What now?" "Stop"', 'I heard "sail". What now?', ["Stop"]),
+    ('ask "I heard "sail". What now?" "Take it off sale" "Stop"', 'I heard "sail". What now?', ["Take it off sale", "Stop"]),
+    ('ask "I heard "sail"?"', 'I heard "sail"?', []),
+    ('ask "Q?" "1" "2" "3" "4" "5"', "Q?", ["1", "2", "3", "4"]),
+    ("ask me something", "", []), ('say "ask"', "", []),
+])  # fmt: skip
+def test_ask_lines(line, question, answers):
+    assert marks.parse_ask(line) == (question, answers)
+
+
+def test_a_misheard_word_brings_its_answers_along(ask):
+    ok, commands, model, _end = ask("announce the video", MISHEARD, "press space\ndone\n", answers=[Answer(pick=0)])
+    question, labels, posted = ask.run.asked[0]
+    assert labels == ["Pause the video", "Read out its title"] and "announce" in question and not posted, "and the step after it was a guess"
+    assert 'chose number 1: "Pause the video"' in model.prompts[1] and ok and commands == ["press space", "done"]
+
+
+def test_a_question_without_answers_takes_words(ask):
+    _ok, commands, model, _end = ask("announce the video", 'ask "What should I do?"\n', "press space\ndone\n", answers=[Answer(words="pause it")])
+    assert ask.run.asked[0][1] == [] and 'answered: "pause it"' in model.prompts[1] and commands == ["press space", "done"]
+    ask.run.posted.clear()
+    _ok, commands, model, _end = ask("announce the video", 'ask "What should I do?"\n', 'done "OK."\n', answers=[Answer()])
+    assert "did not want to answer" in model.prompts[1] and not ask.run.posted
+
+
+def test_nobody_answers_and_the_answers_stay_readable(ask):
+    ok, _commands, _model, end = ask("announce the video", MISHEARD)
+    assert ok and end["asks"] and end["text"].endswith("What should I do? Pause the video / Read out its title?")
+
+
 def test_it_can_be_switched_off(ask):
     _ok, _commands, model, _end = ask("click the pond", PONDS, "done\n", ask_on_screen="never")
     assert "[ASK ON SCREEN]" not in model.prompts[0] and not ask.run.asked
@@ -165,6 +202,9 @@ def test_programs_that_need_a_picture_get_one_at_once(ask):
 
 
 # On the island, by voice and on the phone -----------------------------------------------------------
+
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 from skyhover.island import NOBODY  # noqa: E402
 from skyhover.rings import clear_spot, to_qt  # noqa: E402
@@ -225,6 +265,109 @@ def test_a_yes_for_one_thing_and_time_running_out(app, ui, open_choice):  # noqa
         ui.island._confirm_tick()
         assert answer.result(2) is None, "nobody there is not a no"
     assert NOBODY < -1
+
+
+@pytest.fixture
+def open_question(app, ui):  # noqa: F811
+    """A question that is about nothing on the screen."""
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    spoken = []
+    ui.speaker.speak = lambda text, lang="": spoken.append(text)
+
+    def _open(*labels, question="I heard 'announce the video'. What should I do?"):
+        answer = asyncio.run_coroutine_threadsafe(ui.engine.cb.on_choice(question, list(labels)), loop)
+        _until(app, lambda: ui.island.confirming)
+        return answer
+
+    _open.spoken = spoken
+    yield _open
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(2)
+
+
+TWO = ("Pause the video", "Read out its title")
+
+
+@pytest.mark.parametrize("labels, said, wants", [
+    (TWO, "Pause the video.", Answer(pick=0)), (TWO, "pause", Answer(pick=0)), (TWO, "the second one", Answer(pick=1)), (TWO, "neither", Answer()),
+    (TWO, "make it louder", Answer(words="make it louder")), (TWO, "louder", Answer(words="louder")),
+    ((), "pause the video", Answer(words="pause the video")), ((), "pause", Answer(words="pause")), ((), "yes", Answer(words="yes")),
+    (TWO[:1], "yes", Answer(pick=0)), (TWO[:1], "no", Answer()), (TWO[:1], "read its title", Answer(words="read its title")),
+])  # fmt: skip
+def test_what_was_misheard_can_be_put_right_by_voice(app, ui, open_question, labels, said, wants):  # noqa: F811
+    ui.island.ask_permission("click #4", "An earlier question")
+    ui.island.decide(True)
+    answer = open_question(*labels)
+    assert "announce the video" in (ui.island.confirm_head if len(labels) == 1 else ui.island.choose_head).text(), "not the card from before"
+    assert ui.island.state == ("confirm" if len(labels) == 1 else "choose")
+    if len(labels) != 1:
+        assert ui._take_answer("uhm") and ui.island.confirming, "that is no answer yet"
+    assert ui._take_answer(said) and answer.result(2) == wants and not ui.island.confirming
+
+
+def test_the_answers_can_be_read_clicked_and_typed(app, ui, open_question):  # noqa: F811
+    i = ui.island
+    answer = open_question(*TWO)
+    assert [b.text() for b in i.choices if not b.isHidden()] == ["1    Pause the video", "2    Read out its title"] and "on the screen" not in i.choose_hint.full_text()
+    i.choices[1].click()
+    assert answer.result(2) == Answer(pick=1)
+    for labels in (TWO, ()):
+        answer = open_question(*labels)
+        assert not i.own_words.isHidden() and not i.own_words.text() and i.none_btn.text() == ("None of these" if labels else "Never mind")
+        i._confirm_left = 5
+        QTest.keyClicks(i.own_words, "mute 2")
+        assert i.confirming and i._confirm_left > 100, "a number in their words picks nothing, and typing gives more time"
+        QTest.keyClick(i.own_words, Qt.Key.Key_Return)
+        assert answer.result(2) == Answer(words="mute 2")
+    long = "I heard 'announce the video', which I can't make sense of here. Did you want me to pause the video that is playing in the browser right now?"
+    for labels in (TWO, TWO[:1], ()):
+        answer = open_question(*labels, question=long)
+        head, card = (i.confirm_head if len(labels) == 1 else i.choose_head), i.target()
+        app.processEvents()
+        assert head.heightForWidth(int(card.width()) - 44) <= head.height() + 1 and head.wordWrap(), "all of the question can be read"
+        i.decide(False)
+        answer.result(2)
+
+
+def test_stop_and_phone_on_a_question_in_words(app, ui, open_question, monkeypatch):  # noqa: F811
+    answer = open_question(*TWO)
+    question = ui.phone._question
+    assert question["options"] == list(TWO) and not question["yes"]
+    ui.phone._on_command("ask", {"text": "mute it please"}, "Fold")
+    assert answer.result(2) == Answer(words="mute it please"), "typed on the phone"
+    answer = open_question()
+    assert ui.phone._question["options"] == [] and ui.phone._question["no"] == "Never mind"
+    ui.phone._on_command("answer", {"id": ui.phone._question["id"], "yes": False, "pick": -1}, "Fold")
+    assert answer.result(2) == Answer()
+    answer, stopped = open_question(), []
+    monkeypatch.setattr(type(ui.engine), "is_running", property(lambda _s: True))
+    monkeypatch.setattr(ui.engine, "stop", stopped.append)
+    assert ui._take_answer("Stop.") and stopped == ["Stopped by voice"] and not answer.done()
+    ui.island.decide(False)
+
+
+def test_an_older_question_does_not_get_the_answer(app, ui, open_question):  # noqa: F811
+    got = []
+    ui._ask("Is this about what I'm doing now?", "x", "", "Yes, this job", "No, do it after", got.append)
+    loop_answer = open_question(*TWO) if not ui.island.confirming else None
+    if loop_answer is None:
+        loop = asyncio.new_event_loop()
+        fut = loop.create_future()
+        ui._on_choice("What should I do?", list(TWO), (loop, fut))
+        assert got == [False] and ui.island.state == "choose"
+        ui._take_answer("pause")
+        loop.run_until_complete(asyncio.wait_for(fut, 1))
+        assert fut.result() == Answer(pick=0) and got == [False]
+        loop.close()
+
+
+@pytest.mark.parametrize("said, wants", [("this job", True), ("do it after", False), ("after", False), ("yes", True)])
+def test_the_words_on_the_buttons_count(app, ui, open_question, said, wants):  # noqa: F811
+    got = []
+    ui._ask("Is this about what I'm doing now?", "x", "", "Yes, this job", "No, do it after", got.append)
+    assert ui._take_answer(said) and got == [wants]
 
 
 def test_the_phone_gets_the_choices(app, ui, open_choice):  # noqa: F811

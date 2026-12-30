@@ -120,6 +120,8 @@ def main() -> int:
     ui.show()
     if not settings.setup_done and startup.QUIET not in sys.argv:
         ui.open_setup()
+    elif settings.setup_done and not settings.tour_seen and startup.QUIET not in sys.argv:
+        ui.open_tour()
     _watch_for_reopening(ui.reopened.emit)
     ui.speech_ready = False
     ui.may_download = True

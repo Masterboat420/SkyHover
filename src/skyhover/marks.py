@@ -1,7 +1,8 @@
 """Asking on the screen: what the model marks, and what the user answers.
 
 The model writes one `mark` line for each thing it means and then `ask "question"`. One mark is
-something to say yes or no to; several are a choice. Nothing here draws or clicks.
+something to say yes or no to; several are a choice. A question that is not about a place on the screen, such as
+a word that was heard badly, brings its choices along: `ask "question" "one" "another"`. Nothing here draws or clicks.
 """
 
 from __future__ import annotations
@@ -14,7 +15,12 @@ MOST = 4
 
 INSTRUCTIONS = (
     "[ASK ON SCREEN]\n"
-    "If two or more things on the screen fit the request equally well, do not guess. Mark each one, best first, four at most, then ask:\n"
+    "A question costs the user time, so it is the exception. If a wrong guess is easily put right, because the step only shows, opens, plays, "
+    "pauses, scrolls, switches or resizes something, do the likeliest thing straight away: they see it, and can say \"no, the other one\". "
+    "If the active window has nothing to do with the request but another open window fits, focus that one and do it there.\n"
+    "Ask only when nothing likely fits what they said, or when you had to guess at a word or at which one they mean and a wrong guess would "
+    "close, rename, change, send, buy or delete something.\n"
+    "If two or more things on the screen then fit equally well, mark each one, best first, four at most, and ask:\n"
     'mark #12 "Mill Pond"\n'
     'mark X Y W H "Otter Pond"\n'
     'ask "Which pond do you mean?"\n'
@@ -23,7 +29,12 @@ INSTRUCTIONS = (
     "they mean, mark only that one thing, with what will happen to it, and ask for a yes:\n"
     'mark #12 "Mill Pond becomes Miller Pond"\n'
     'ask "Rename this one to Miller Pond?"\n'
-    "Write nothing after ask: the answer comes in the next turn. Ask in the user's language. If the request is clear, do not ask, just do it."
+    "If it is about something you cannot mark, put the answers behind the question, best first:\n"
+    "ask \"I heard 'open the male bond'. What should I open?\" \"Mill Pond.docx\" \"The Mailbox window\"\n"
+    "Each answer is one exact thing you can do here now, in plain words without keys or codes, with the names as they are on the screen, and it "
+    "has to fit what they said by its sound or its meaning. Two good answers are better than four. No opposites, no fillers, nothing vague and "
+    "nothing far-fetched: if only one fits, give only that one, and if none does, give none. They can always reply in their own words.\n"
+    "Write nothing after ask: the answer comes in the next turn. Ask in the user's language."
 )
 
 _MARK_RE = re.compile(
@@ -31,7 +42,9 @@ _MARK_RE = re.compile(
     (?:\s+"(?P<label>(?:[^"\\]|\\.)*)")?\s*$""",
     re.I | re.X,
 )
-_ASK_RE = re.compile(r'^\s*ask\s+"((?:[^"\\]|\\.)+)"\s*$', re.I)
+_QUOTED = r'"(?:[^"\\]|\\.)+"'
+_ASK_RE = re.compile(rf"^\s*ask\s+({_QUOTED})((?:[\s,|/]+{_QUOTED})*)\s*$", re.I)
+_LOOSE_ASK_RE = re.compile(r'^\s*ask\s+"(.+)"\s*$', re.I)  # with quotes inside that should have been marked
 
 
 @dataclass(frozen=True)
@@ -81,9 +94,17 @@ def parse_mark(line: str) -> Wanted | None:
     return Wanted(box=(float(m["x"]), float(m["y"]), float(m["w"]), float(m["h"])), label=label)
 
 
-def parse_ask(line: str) -> str:
-    m = _ASK_RE.match(line)
-    return _plain(m[1])[:240] if m else ""
+def parse_ask(line: str) -> tuple[str, list[str]]:
+    """(the question, the answers to choose from). An empty question: this is no ask line."""
+    if m := _ASK_RE.match(line):
+        parts = [m[1][1:-1], *(q[1:-1] for q in re.findall(_QUOTED, m[2]))]
+    elif m := _LOOSE_ASK_RE.match(line):
+        parts = re.split(r'(?<=[.?!])"\s+"', m[1], maxsplit=1)
+        parts = [parts[0], *(re.split(r'"\s+"', parts[1]) if len(parts) > 1 else [])]
+    else:
+        return "", []
+    question, *answers = (_plain(p) for p in parts)
+    return question[:240], list(dict.fromkeys(a[:80] for a in answers if a))[:MOST]
 
 
 # Spoken answers -----------------------------------------------------------------------------
@@ -129,24 +150,37 @@ def picked(text: str, labels: list[str]) -> int | None:
     if len(named) == 1 and not rest:
         n = named.pop()
         return n if n < len(labels) else None
-    # By name: every word they said is in one label, and in no other
+    return by_name(text, labels)
+
+
+def by_name(text: str, labels: list[str]) -> int | None:
+    """The choice that has every word they said, if no other has them too."""
+    said = _words(text)
+    if not said or len(said) > 12:
+        return None
+    around = {w for word in _AROUND for w in _words(word)}
+    exact = [n for n, label in enumerate(labels) if _words(label) == said]
+    if len(exact) == 1:
+        return exact[0]
     content = [w for w in said if w not in around] or said
     fits = [n for n, label in enumerate(labels) if content and all(w in _words(label) for w in content)]
     return fits[0] if len(fits) == 1 else None
 
 
-def told(question: str, marks: list[Mark], answer: Answer) -> str:
+def told(question: str, choices: list[str], answer: Answer) -> str:
     """What the model is told about the answer."""
     asked = f'You asked "{question}".'
     if answer.words:
         return f'{asked} The user answered: "{answer.words}". Go by that. Look at the screen as it is now.'
+    if not choices:
+        return f'{asked} The user did not want to answer. Do nothing more, and write done "...", in a few words.'
     if answer.pick < 0:
         return (
-            f"{asked} The user said no{' to all of them' if len(marks) > 1 else ''}. Do not do it. If you can see what else they may mean, "
+            f"{asked} The user said no{' to all of them' if len(choices) > 1 else ''}. Do not do it. If you can see what else they may mean, "
             'ask once more with other marks. Otherwise write done "..." with a short question about what they want.'
         )
-    if len(marks) > 1 and marks[answer.pick].label:
-        return f'{asked} The user chose number {answer.pick + 1}: "{marks[answer.pick].label}". Do it with that one now, without asking again.'
-    if len(marks) > 1:
+    if len(choices) > 1 and choices[answer.pick]:
+        return f'{asked} The user chose number {answer.pick + 1}: "{choices[answer.pick]}". Do it with that one now, without asking again.'
+    if len(choices) > 1:
         return f"{asked} The user chose the one you marked as number {answer.pick + 1}. Do it with that one now, without asking again."
-    return f"{asked} The user said yes. Do exactly that now, without asking again."
+    return f"{asked} The user said yes{f' to {choices[0]!r}' if choices[0] else ''}. Do exactly that now, without asking again."

@@ -121,7 +121,9 @@ def test_the_whole_way_with_google(app, new_user, tmp_path):  # noqa: F811
     assert saved.setup_done and (saved.mode, saved.safety_mode) == ("drive", "safety")
     assert saved.provider.startswith("antigravity:") and saved.hard_model.startswith("antigravity:")
     assert saved.subagent_provider.startswith("antigravity:") and new_user.warmed == [saved.provider]
-    assert not window.isVisible() and new_user.island.state == "ask"
+    assert not window.isVisible() and new_user.tour.isVisible()
+    new_user.tour.close()
+    assert new_user.island.state == "ask"
 
 
 def test_a_failed_attempt_can_be_repeated(app, new_user, world):  # noqa: F811

@@ -299,7 +299,8 @@ class Island(QWidget):
     decided = Signal(bool)
     remark_answered = Signal(str)  # "show" | "fix" | "wrong" | "close"
     power_clicked = Signal()
-    chosen = Signal(int)  # which of several things on the screen: from 0, or -1 for none of them
+    chosen = Signal(int)  # which of several things: from 0, or -1 for none of them
+    worded = Signal(str)  # an answer in the user's own words
     moved = Signal(int, int)
 
     def __init__(self) -> None:
@@ -325,7 +326,8 @@ class Island(QWidget):
         self._ears_on = False
         self.power = ""  # what power mode has used so far, while it is on
         self._on_silence = False  # what no answer means
-        self.choosing = 0  # how many things there are to choose from, while asking
+        self.choosing = False  # a question with answers to choose from, or one to answer in words
+        self.offered = 0  # how many answers there are
         self._home: QPoint | None = None  # where it goes back to after making room
         self.paused = self.watching = False
         self.phone = ""
@@ -557,6 +559,8 @@ class Island(QWidget):
         col.setSpacing(5)
         self.confirm_head = QLabel()
         self.confirm_head.setFont(font(18, SEMI, display=True))
+        self.confirm_head.setWordWrap(True)
+        self.confirm_head.setTextFormat(Qt.TextFormat.PlainText)
         col.addWidget(self.confirm_head)
         self.confirm_text = QLabel()
         self.confirm_text.setFont(font(15))
@@ -579,7 +583,7 @@ class Island(QWidget):
         return page
 
     def _build_choose(self) -> QWidget:
-        """Several things on the screen could be meant. The same choices as the numbers there."""
+        """Several things could be meant. If they are on the screen, these are the same numbers as there."""
         page = QWidget()
         col = QVBoxLayout(page)
         col.setContentsMargins(22, 18, 22, 20)
@@ -600,8 +604,17 @@ class Island(QWidget):
             b.clicked.connect(lambda _c=False, i=n: self.choose(i))
             self.choices.append(b)
             col.addWidget(b)
+        self.own_words = QLineEdit()
+        self.own_words.setFont(font(14.5))
+        self.own_words.setPlaceholderText("Or type what you meant")
+        self.own_words.setAccessibleName("Your answer")
+        self.own_words.setMaxLength(1000)
+        self.own_words.setStyleSheet("QLineEdit { background: rgba(255,255,255,190); border: 1px solid rgba(14,42,72,46); border-radius: 10px; padding: 8px 12px; }")
+        self.own_words.textEdited.connect(lambda: self.restart_countdown(CHOOSE_S))  # they are writing
+        self.own_words.returnPressed.connect(lambda: self.own_words.text().strip() and self.worded.emit(self.own_words.text().strip()))
+        col.addWidget(self.own_words)
         col.addStretch()
-        none = _button("None of these", "link", 14)
+        self.none_btn = none = _button("None of these", "link", 14)
         none.clicked.connect(lambda: self.choose(-1))
         stop = _button("Stop", "link", 14)
         stop.clicked.connect(self.stop_clicked)
@@ -892,7 +905,7 @@ class Island(QWidget):
         self.confirm_text.setText(text if hidden <= 0 else f"{text[:240]}… ({hidden} more characters, point here to read them)")
         self.confirm_text.setToolTip(text if hidden > 0 else "")
         self.confirm_reason.setText(reason[:1].upper() + reason[1:])
-        self.confirming = True
+        self.confirming, self.choosing = True, False
         self.timed_out = False
         self._on_silence = silence
         self._confirm_total = self._confirm_left = seconds * 10
@@ -901,18 +914,26 @@ class Island(QWidget):
         self.pace.hold(True)
         self.sync()
 
-    def ask_choice(self, question: str, labels: Sequence[str]) -> None:
-        """Which of the things ringed on the screen?"""
+    def ask_choice(self, question: str, labels: Sequence[str], *, ringed: bool = True) -> None:
+        """Which of these? `ringed`: they are numbered on the screen too. Without labels it is answered in words."""
         self.choose_head.setText(question)
-        self.choose_hint.setText("Say a number, or click one here or on the screen")
+        self.choose_hint.setText(
+            "Say a number, or click one here or on the screen" if ringed
+            else "Say or click one, or answer in your own words" if labels else "Say your answer, or type it here"
+        )  # fmt: skip
+        self.own_words.clear()
+        self.own_words.setVisible(not ringed)
+        self.own_words.setPlaceholderText("Or type what you meant" if labels else "Type your answer")
+        self.none_btn.setText("None of these" if labels else "Never mind")
+        most = 44 if ringed else 60
         for n, b in enumerate(self.choices):
             b.setVisible(n < len(labels))
             if n < len(labels):
                 name = labels[n] or "This one"
-                b.setText(f"{n + 1}    {name if len(name) <= 44 else name[:43].rstrip() + '…'}")
+                b.setText(f"{n + 1}    {name if len(name) <= most else name[:most - 1].rstrip() + '…'}")
                 b.setToolTip(name)
                 b.setAccessibleName(f"{n + 1}: {name}")
-        self.choosing = len(labels)
+        self.offered, self.choosing = min(len(labels), len(self.choices)), True
         self.confirming = True
         self.timed_out = False
         self._confirm_total = self._confirm_left = CHOOSE_S * 10
@@ -924,7 +945,7 @@ class Island(QWidget):
     def choose(self, n: int) -> None:
         """Answer a choice once."""
         if self.confirming and self.choosing:
-            self.choosing = 0
+            self.choosing = False
             self._settle()
             self.chosen.emit(n)
 
@@ -1055,13 +1076,16 @@ class Island(QWidget):
             return 780 if self.time_label.text() or self.phone or self.paused or self.waiting else 620, 74 + (70 if self.cards_box.count() else 0), 24
         if state == "confirm":
             lines = self.confirm_text.heightForWidth(420 - 44)
-            return 420, 164 + max(20, min(lines, 240)), 24
+            more = max(0, min(self.confirm_head.heightForWidth(420 - 44), 170) - self.confirm_head.fontMetrics().height())  # a long question
+            return 420, 164 + more + max(20, min(lines, 240)), 24
         if state == "remark":
             lines = self.remark_text.heightForWidth(480 - 100)
             return 480, 74 + max(24, min(lines, 120)), 22
         if state == "choose":
-            lines = self.choose_head.heightForWidth(420 - 44)
-            return 420, 112 + max(24, min(lines, 96)) + self.choosing * 47, 24
+            words = not self.own_words.isHidden()
+            w = 520 if words else 420
+            lines = self.choose_head.heightForWidth(w - 44)
+            return w, 112 + max(24, min(lines, 170)) + (self.offered + words) * 47, 24
         lines = self.result_text.heightForWidth(520 - 118)
         return 520, 32 + max(30, min(lines, 340)), 22
 
@@ -1281,7 +1305,7 @@ class Island(QWidget):
             self.toggle_formation()
 
     def keyPressEvent(self, event) -> None:
-        if self.choosing and event.text() and event.text() in "1234"[: self.choosing]:
+        if self.choosing and event.text() and event.text() in "1234"[: self.offered]:
             self.choose(int(event.text()) - 1)
             return
         if event.key() == Qt.Key.Key_Escape:

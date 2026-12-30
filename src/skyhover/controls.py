@@ -303,6 +303,24 @@ class Controls:
             return True
         return False
 
+    def focus(self, control: Control) -> bool:
+        """Put the text cursor in a field without the mouse. False if it isn't there afterwards."""
+        if control.ref is None:
+            return False
+        try:
+            return bool(self._run(self._focus, control.ref, timeout=1.5))
+        except Exception:
+            return False
+
+    def _focus(self, el: Any) -> bool:
+        el.SetFocus()
+        until = time.monotonic() + 0.3
+        while not el.CurrentHasKeyboardFocus:
+            if time.monotonic() > until:
+                return False
+            time.sleep(0.01)
+        return True
+
     def fill(self, control: Control, text: str, focus: bool = True) -> bool:
         """Replace a field's text at once. False if the program does not take it that way."""
         if control.ref is None:
